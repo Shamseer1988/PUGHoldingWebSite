@@ -8,6 +8,42 @@ const nextConfig = {
       { protocol: "https", hostname: "**.r2.cloudflarestorage.com" },
     ],
   },
+  async redirects() {
+    // Old site URLs -> current pages. `permanent: true` sends a 308.
+    return [
+      ["/about-us", "/about"],
+      ["/contact-us", "/contact"],
+      ["/careers/finance-manager", "/careers"],
+      ["/our-services/wholesale", "/companies"],
+      [
+        "/our-services/wholesale/paris-food-international",
+        "/companies/paris-food-international",
+      ],
+      [
+        "/our-services/wholesale/doha-fashion-wholesale",
+        "/companies/doha-fashion",
+      ],
+      [
+        "/our-services/retail/paris-hyper-market-muntazah",
+        "/companies/paris-hyper-market",
+      ],
+      [
+        "/our-services/retail/paris-hyper-market-al-athiya",
+        "/companies/paris-hyper-market",
+      ],
+      ["/www.parishypermarket.com", "/companies/paris-hyper-market"],
+      [
+        "/our-services/distribution/yellow-tech-trading",
+        "/companies/yellowtech-trading",
+      ],
+      ["/maharib-foods", "/companies/maharib-fresh-trading"],
+      ["/our-services/retail/al-mihrab-grocery", "/companies/al-mihrab-groceries"],
+    ].map(([source, destination]) => ({
+      source,
+      destination,
+      permanent: true,
+    }));
+  },
   async rewrites() {
     // Admin-controlled domain-verification files (Google Search Console,
     // Bing, Pinterest, Yandex, generic *-verification.html). The backend
