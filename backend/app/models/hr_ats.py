@@ -60,7 +60,6 @@ JOB_STATUS_OPEN = "open"
 JOB_STATUS_ON_HOLD = "on_hold"
 JOB_STATUS_CLOSED = "closed"
 JOB_STATUSES = (JOB_STATUS_OPEN, JOB_STATUS_ON_HOLD, JOB_STATUS_CLOSED)
-JOB_STATUSES = (JOB_STATUS_OPEN, JOB_STATUS_ON_HOLD, JOB_STATUS_CLOSED)
 
 # Employment type
 EMPLOYMENT_FULL_TIME = "full_time"
@@ -107,23 +106,11 @@ RECRUITMENT_STATUSES = (
     STATUS_BLACKLISTED,
 )
 
-APPLICATION_STATUSES = (
-    STATUS_CV_RECEIVED,
-    STATUS_AI_REVIEWED,
-    STATUS_HR_REVIEW_PENDING,
-    STATUS_SHORTLISTED,
-    STATUS_FIRST_INTERVIEW,
-    STATUS_TECHNICAL_INTERVIEW,
-    STATUS_FINAL_INTERVIEW,
-    STATUS_WAITING_LIST,
-    STATUS_RECOMMENDED_FOR_OFFER,
-    STATUS_SELECTED,
-    STATUS_OFFER_SENT,
-    STATUS_JOINED,
-    STATUS_NOT_JOINED,
-    STATUS_REJECTED,
-    STATUS_BLACKLISTED,
-)
+# ``APPLICATION_STATUSES`` is a backward-compatible alias of
+# ``RECRUITMENT_STATUSES``. They were byte-identical literals that could
+# silently drift apart; collapsing them to one canonical tuple means a new
+# pipeline status can never be added to one and missed in the other.
+APPLICATION_STATUSES = RECRUITMENT_STATUSES
 
 # Statuses that require a mandatory reason on transition.
 STATUSES_REQUIRING_REASON = (STATUS_REJECTED, STATUS_BLACKLISTED)
@@ -181,6 +168,11 @@ OFFER_APPROVAL_STATUSES = (
 OFFER_JOINING_PENDING = "pending"
 OFFER_JOINING_JOINED = "joined"
 OFFER_JOINING_NOT_JOINED = "not_joined"
+OFFER_JOINING_STATUSES = (
+    OFFER_JOINING_PENDING,
+    OFFER_JOINING_JOINED,
+    OFFER_JOINING_NOT_JOINED,
+)
 
 OFFER_STATUSES = (
     OFFER_DRAFT,
@@ -481,6 +473,11 @@ class Candidate(Base, TimestampMixin):
     full_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), index=True)
     mobile: Mapped[Optional[str]] = mapped_column(String(40), index=True)
+    # Phase 2 — optional, used by the assessment workflow's identity
+    # verification step (candidate enters any of email / mobile / DOB
+    # to prove they own the invite link). Populated from the public
+    # apply form when present; HR can also add it from the drawer.
+    date_of_birth: Mapped[Optional[date]] = mapped_column(Date)
     nationality: Mapped[Optional[str]] = mapped_column(String(120))
     current_location: Mapped[Optional[str]] = mapped_column(String(255))
     current_designation: Mapped[Optional[str]] = mapped_column(String(255))
@@ -996,6 +993,11 @@ class OfferTracking(Base, TimestampMixin):
     attachment_url: Mapped[Optional[str]] = mapped_column(String(500))
     remarks: Mapped[Optional[str]] = mapped_column(Text)
 
+    # Editable offer-letter body — rendered from a template's merge fields,
+    # then editable by HR. When set, the PDF renders this as the letter's
+    # main body in place of the default generated opening prose.
+    letter_body: Mapped[Optional[str]] = mapped_column(Text)
+
     # Top-level lifecycle status (Phase 6 — see OFFER_STATUSES enum).
     status: Mapped[str] = mapped_column(
         String(20),
@@ -1061,6 +1063,10 @@ class OfferTracking(Base, TimestampMixin):
             _enum_in_clause("approval_status", OFFER_APPROVAL_STATUSES),
             name="ck_hr_offers_approval_status",
         ),
+        CheckConstraint(
+            _enum_in_clause("joining_status", OFFER_JOINING_STATUSES),
+            name="ck_hr_offers_joining_status",
+        ),
     )
 
 
@@ -1093,6 +1099,36 @@ class OfferStatusHistory(Base):
     offer: Mapped[OfferTracking] = relationship(back_populates="status_history")
 
 
+class OfferLetterTemplate(Base, TimestampMixin):
+    """A reusable offer-letter body with merge fields.
+
+    The ``body`` carries ``{{tokens}}`` (e.g. ``{{candidate_name}}``,
+    ``{{position}}``, ``{{salary}}``, ``{{joining_date}}``,
+    ``{{company}}``). When HR applies a template to an offer, the tokens
+    are substituted from the offer/candidate/job context and the rendered
+    text is stored on ``OfferTracking.letter_body`` (and stays editable).
+    Mirrors the ScorecardTemplate pattern.
+    """
+
+    __tablename__ = "hr_offer_letter_templates"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    # At most one default — the offer drawer pre-selects it. Enforced in
+    # the service layer (clearing other defaults on set), not the DB.
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    created_by_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
 # ---------------------------------------------------------------------------
 # AI settings (Phase 13 — single row, id=1)
 # ---------------------------------------------------------------------------
@@ -1104,6 +1140,21 @@ AI_MODE_DISABLED = "disabled"
 AI_MODE_MOCK = "mock"
 AI_MODE_LIVE = "live"
 AI_MODES = (AI_MODE_DISABLED, AI_MODE_MOCK, AI_MODE_LIVE)
+
+# Provider values: which backend serves "live" chat. "azure" → Azure
+# OpenAI (the historic default); "openai_compatible" → any server that
+# speaks the OpenAI REST API (vLLM, LM Studio, Together, OpenAI direct);
+# "ollama" → a local Ollama daemon (also OpenAI-compatible, just with a
+# sensible default base URL). When the column is NULL the resolver
+# falls back to the ``AI_PROVIDER`` env var and finally to ``azure``.
+AI_PROVIDER_AZURE = "azure"
+AI_PROVIDER_OPENAI_COMPATIBLE = "openai_compatible"
+AI_PROVIDER_OLLAMA = "ollama"
+AI_PROVIDERS = (
+    AI_PROVIDER_AZURE,
+    AI_PROVIDER_OPENAI_COMPATIBLE,
+    AI_PROVIDER_OLLAMA,
+)
 
 
 class AISetting(Base, TimestampMixin):
@@ -1124,9 +1175,19 @@ class AISetting(Base, TimestampMixin):
         default=AI_MODE_DISABLED,
         server_default=AI_MODE_DISABLED,
     )
+    # Which provider serves "live" chat. NULL → fall back to the
+    # ``AI_PROVIDER`` env var, then ``azure``. See the AI_PROVIDER_*
+    # constants above.
+    provider: Mapped[Optional[str]] = mapped_column(String(32))
     azure_endpoint: Mapped[Optional[str]] = mapped_column(String(500))
     azure_deployment: Mapped[Optional[str]] = mapped_column(String(120))
     azure_api_version: Mapped[Optional[str]] = mapped_column(String(40))
+    # Base URL for OpenAI-compatible / Ollama providers (ignored for
+    # Azure, which uses ``azure_endpoint`` + ``azure_deployment``).
+    # NULL → fall back to the ``AI_BASE_URL`` env var (and a localhost
+    # default for Ollama). The API key for these providers always
+    # lives in ``AI_API_KEY`` in .env — never in the database.
+    base_url: Mapped[Optional[str]] = mapped_column(String(500))
     # Free-form model name written to the audit record / displayed in the
     # UI. For Azure this is usually the deployment name; we keep it
     # separate so it stays human-readable even when deployments change.
@@ -1219,6 +1280,13 @@ class JobApprovalHistory(Base):
 
     job_opening: Mapped[JobOpening] = relationship(back_populates="approval_history")
 
+    __table_args__ = (
+        CheckConstraint(
+            _enum_in_clause("action", APPROVAL_ACTIONS),
+            name="ck_hr_job_approval_history_action",
+        ),
+    )
+
 
 # ---------------------------------------------------------------------------
 # Job revision (pending edit of an approved job)
@@ -1255,6 +1323,13 @@ class JobRevision(Base, TimestampMixin):
     remarks: Mapped[Optional[str]] = mapped_column(Text)
 
     job_opening: Mapped[JobOpening] = relationship(back_populates="revisions")
+
+    __table_args__ = (
+        CheckConstraint(
+            _enum_in_clause("status", REVISION_STATUSES),
+            name="ck_hr_job_revisions_status",
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1294,6 +1369,13 @@ class EmailLog(Base):
         nullable=False,
         server_default=func.now(),
         index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            _enum_in_clause("status", EMAIL_LOG_STATUSES),
+            name="ck_hr_email_logs_status",
+        ),
     )
 
 
@@ -1376,6 +1458,13 @@ class CandidateAutoReview(Base, TimestampMixin):
     )
     reviewed_by_system: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            _enum_in_clause("decision", AUTO_REVIEW_DECISIONS),
+            name="ck_hr_candidate_auto_reviews_decision",
+        ),
     )
 
 
@@ -1599,5 +1688,9 @@ class ScheduledReport(Base, TimestampMixin):
         CheckConstraint(
             _enum_in_clause("frequency", SCHEDULED_REPORT_FREQUENCIES),
             name="ck_hr_scheduled_reports_frequency",
+        ),
+        CheckConstraint(
+            _enum_in_clause("last_run_status", SCHEDULED_REPORT_STATUSES),
+            name="ck_hr_scheduled_reports_last_run_status",
         ),
     )

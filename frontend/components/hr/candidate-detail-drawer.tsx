@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,6 +14,7 @@ import {
 } from "lucide-react";
 
 import { CandidateAIReviewPanel } from "@/components/hr/candidate-ai-review-panel";
+import { CandidateAssessmentsPanel } from "@/components/hr/candidate-assessments-panel";
 import { CandidateInterviewsPanel } from "@/components/hr/candidate-interviews-panel";
 import { CandidateTimeline } from "@/components/hr/candidate-timeline";
 import { CandidateScorePanel } from "@/components/hr/candidate-score-panel";
@@ -26,7 +26,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { hrApi, HrApiError } from "@/lib/hr/api";
-import { env } from "@/lib/env";
 import type {
   Candidate,
   CandidateExtractedData,
@@ -35,10 +34,19 @@ import type {
   ParsedEducationEntry,
 } from "@/lib/hr/types";
 
+export type CandidateDrawerTab =
+  | "overview"
+  | "workflow"
+  | "interviews"
+  | "assessments"
+  | "activity";
+
 interface CandidateDetailDrawerProps {
   candidateId: number | null;
   onClose: () => void;
   onSaved?: (candidate: Candidate) => void;
+  /** Tab to open on first render (defaults to Overview). */
+  initialTab?: CandidateDrawerTab;
 }
 
 interface CandidateForm {
@@ -93,11 +101,21 @@ const EMPTY_EXTRACTED_FORM: ExtractedForm = {
   full_text: "",
 };
 
+const DRAWER_TABS: { key: CandidateDrawerTab; label: string }[] = [
+  { key: "overview", label: "Overview" },
+  { key: "workflow", label: "Workflow" },
+  { key: "interviews", label: "Interviews" },
+  { key: "assessments", label: "Assessments" },
+  { key: "activity", label: "Activity" },
+];
+
 export function CandidateDetailDrawer({
   candidateId,
   onClose,
   onSaved,
+  initialTab = "overview",
 }: CandidateDetailDrawerProps) {
+  const [tab, setTab] = React.useState<CandidateDrawerTab>(initialTab);
   const [loading, setLoading] = React.useState(false);
   const [candidate, setCandidate] = React.useState<Candidate | null>(null);
   const [form, setForm] = React.useState<CandidateForm>(EMPTY_CANDIDATE_FORM);
@@ -107,6 +125,7 @@ export function CandidateDetailDrawer({
   const [savingCandidate, setSavingCandidate] = React.useState(false);
   const [savingExtracted, setSavingExtracted] = React.useState(false);
   const [reparsing, setReparsing] = React.useState(false);
+  const [openingCv, setOpeningCv] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [toast, setToast] = React.useState<string | null>(null);
 
@@ -117,6 +136,7 @@ export function CandidateDetailDrawer({
       setError(null);
       return;
     }
+    setTab(initialTab);
     void load(candidateId);
   }, [candidateId]);
 
@@ -240,6 +260,24 @@ export function CandidateDetailDrawer({
     }
   }
 
+  async function openCv() {
+    if (candidateId == null) return;
+    setOpeningCv(true);
+    setError(null);
+    try {
+      const { url } = await hrApi.get<{ url: string; expires_in: number }>(
+        `/hr/candidates/${candidateId}/cv-url`,
+      );
+      // ``noopener,noreferrer`` matches the previous <a> link semantics
+      // and keeps the signed URL out of the new tab's ``window.opener``.
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      setError((err as HrApiError).message);
+    } finally {
+      setOpeningCv(false);
+    }
+  }
+
   async function reparse() {
     if (candidateId == null) return;
     if (
@@ -331,17 +369,27 @@ export function CandidateDetailDrawer({
 
         {/* Quick-action toolbar */}
         <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-5 py-2">
-          {cvDoc && (
-            <Button asChild variant="outline" size="sm">
-              <Link
-                href={resolveCvUrl(cvDoc.file_path)}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
+          {cvDoc && candidate && (
+            // CV bytes live on R2 under a private key. We fetch a
+            // fresh signed URL from ``/cv-url`` through the
+            // authenticated HR API client, then ``window.open`` it —
+            // an ``<a href>`` to the 302 endpoint can't carry the
+            // Bearer JWT into the new tab (it lives in localStorage,
+            // not a cookie) so the redirect 401s before reaching R2.
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={openCv}
+              disabled={openingCv}
+            >
+              {openingCv ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
                 <FileText className="h-3.5 w-3.5" />
-                Open CV
-                <ExternalLink className="h-3 w-3" />
-              </Link>
+              )}
+              Open CV
+              <ExternalLink className="h-3 w-3" />
             </Button>
           )}
           <Button
@@ -359,6 +407,27 @@ export function CandidateDetailDrawer({
             Re-parse CV
           </Button>
         </div>
+
+        {/* Tabs */}
+        {candidate && !loading && (
+          <div className="flex gap-1 overflow-x-auto border-b border-border/60 px-5">
+            {DRAWER_TABS.map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTab(t.key)}
+                aria-pressed={tab === t.key}
+                className={`-mb-px shrink-0 border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
+                  tab === t.key
+                    ? "border-primary text-primary"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto">
@@ -385,7 +454,8 @@ export function CandidateDetailDrawer({
 
               <Toast message={toast} onClose={() => setToast(null)} />
 
-              {/* --- Candidate identity + headline --- */}
+              {/* --- Overview: candidate identity + headline --- */}
+              {tab === "overview" && (
               <section className="space-y-3 rounded-xl border border-border/60 bg-card p-5">
                 <header className="flex items-center justify-between">
                   <div>
@@ -524,49 +594,79 @@ export function CandidateDetailDrawer({
                   </Field>
                 </div>
               </section>
+              )}
 
               {/* --- Workflow / status pipeline --- */}
-              <CandidateWorkflowPanel
-                candidate={candidate}
-                onChanged={() => void load(candidate.id)}
-              />
-
-              {/* --- Unified timeline (recruitment + interview + offer) --- */}
-              <section className="space-y-3 rounded-xl border border-border/60 bg-card p-5">
-                <header>
-                  <h3 className="text-sm font-semibold">Activity timeline</h3>
-                  <p className="text-xs text-muted-foreground">
-                    Every recruitment status change, interview, and offer event
-                    for this candidate, newest first.
-                  </p>
-                </header>
-                <CandidateTimeline
-                  candidateId={candidate.id}
-                  refreshKey={candidate.applications.length}
+              {tab === "workflow" && (
+                <CandidateWorkflowPanel
+                  candidate={candidate}
+                  onChanged={() => void load(candidate.id)}
                 />
-              </section>
+              )}
+
+              {/* --- Activity: unified timeline (recruitment + interview + offer) --- */}
+              {tab === "activity" && (
+                <section className="space-y-3 rounded-xl border border-border/60 bg-card p-5">
+                  <header>
+                    <h3 className="text-sm font-semibold">Activity timeline</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Every recruitment status change, interview, and offer event
+                      for this candidate, newest first.
+                    </p>
+                  </header>
+                  <CandidateTimeline
+                    candidateId={candidate.id}
+                    refreshKey={candidate.applications.length}
+                  />
+                </section>
+              )}
 
               {/* --- Interviews --- */}
-              <CandidateInterviewsPanel
-                candidate={candidate}
-                onChanged={() => void load(candidate.id)}
-              />
+              {tab === "interviews" && (
+                <CandidateInterviewsPanel
+                  candidate={candidate}
+                  onChanged={() => void load(candidate.id)}
+                />
+              )}
 
-              {/* --- Scoring --- */}
-              <CandidateScorePanel
-                candidateId={candidate.id}
-                applications={candidate.applications}
-                onChanged={() => void load(candidate.id)}
-              />
+              {/* --- Assessments (Phase 2) --- */}
+              {tab === "assessments" && (
+                <CandidateAssessmentsPanel
+                  candidate={candidate}
+                  onChanged={() => void load(candidate.id)}
+                />
+              )}
 
-              {/* --- AI review --- */}
-              <CandidateAIReviewPanel
-                candidateId={candidate.id}
-                applications={candidate.applications}
-                onChanged={() => void load(candidate.id)}
-              />
+              {/* --- Overview: Scoring (collapsible) --- */}
+              {tab === "overview" && (
+                <details open className="rounded-xl">
+                  <summary className="cursor-pointer list-none pb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Scoring
+                  </summary>
+                  <CandidateScorePanel
+                    candidateId={candidate.id}
+                    applications={candidate.applications}
+                    onChanged={() => void load(candidate.id)}
+                  />
+                </details>
+              )}
 
-              {/* --- Extracted data --- */}
+              {/* --- Overview: AI review (collapsible) --- */}
+              {tab === "overview" && (
+                <details open className="rounded-xl">
+                  <summary className="cursor-pointer list-none pb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    AI review
+                  </summary>
+                  <CandidateAIReviewPanel
+                    candidateId={candidate.id}
+                    applications={candidate.applications}
+                    onChanged={() => void load(candidate.id)}
+                  />
+                </details>
+              )}
+
+              {/* --- Overview: Extracted CV data --- */}
+              {tab === "overview" && (
               <section className="space-y-3 rounded-xl border border-border/60 bg-card p-5">
                 <header className="flex items-center justify-between">
                   <div>
@@ -667,6 +767,7 @@ export function CandidateDetailDrawer({
                   </details>
                 )}
               </section>
+              )}
             </div>
           )}
         </div>
@@ -736,14 +837,3 @@ function parseInt2(value: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function resolveCvUrl(path: string): string {
-  if (/^https?:\/\//i.test(path)) return path;
-  if (path.startsWith("/api/")) {
-    try {
-      return `${new URL(env.apiBaseUrl).origin}${path}`;
-    } catch {
-      return path;
-    }
-  }
-  return path;
-}

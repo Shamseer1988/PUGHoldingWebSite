@@ -11,14 +11,19 @@
 """
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 
-logger = logging.getLogger(__name__)
+# Phase A-4: structured-logging pattern demonstration. The HR candidate
+# surface logs failures during CV parse / auto-review, and those lines
+# need to correlate with the request-id stamped by the middleware.
+from app.core.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -27,6 +32,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.responses import RedirectResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, object_session
 
@@ -44,6 +50,7 @@ from app.auth.permissions import (
     PERM_HR_CANDIDATES_VIEW_DEPT,
     PERM_HR_CANDIDATES_VIEW_FULL,
     PERM_HR_CANDIDATES_VIEW_LIST,
+    PERM_HR_CV_DOWNLOAD,
 )
 from app.core.database import get_db
 from app.models.auth import User
@@ -113,6 +120,10 @@ from app.ai.candidate_review import (
     resolve_config,
 )
 from app.services.audit_log import record_audit
+from app.services.hr_realtime import (
+    broadcast_candidate_application_new,
+    broadcast_candidate_status_changed,
+)
 from app.services.candidate_intake import (
     DuplicateApplicationError,
     IntakeForm,
@@ -418,6 +429,7 @@ def get_candidate(
 )
 def upload_candidate(
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_permission(PERM_HR_CANDIDATES_EDIT)),
     file: UploadFile = File(...),
@@ -497,20 +509,36 @@ def upload_candidate(
     )
     db.commit()
 
+    # Phase C-2: real-time toast on every connected HR console. The
+    # endpoint is sync (the ingest path is blocking); BackgroundTasks
+    # runs the async broadcast on the event loop after the response
+    # ships so the operator sees the 201 before the toast.
+    job_title = (
+        result.application.job_opening.title
+        if result.application.job_opening is not None
+        else None
+    )
+    job_slug = (
+        result.application.job_opening.slug
+        if result.application.job_opening is not None
+        else None
+    )
+    background_tasks.add_task(
+        broadcast_candidate_application_new,
+        candidate_id=result.candidate.id,
+        candidate_name=result.candidate.full_name,
+        application_id=result.application.id,
+        job_title=job_title,
+        job_slug=job_slug,
+        source="manual_upload",
+    )
+
     return ApplicationSubmissionResponse(
         candidate_id=result.candidate.id,
         application_id=result.application.id,
         was_existing_candidate=result.was_existing_candidate,
-        job_title=(
-            result.application.job_opening.title
-            if result.application.job_opening is not None
-            else None
-        ),
-        job_slug=(
-            result.application.job_opening.slug
-            if result.application.job_opening is not None
-            else None
-        ),
+        job_title=job_title,
+        job_slug=job_slug,
     )
 
 
@@ -1549,6 +1577,7 @@ def change_application_status(
     application_id: int,
     payload: CandidateStatusChange,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_permission(PERM_HR_CANDIDATES_STATUS_UPDATE)),
 ) -> CandidateRead:
@@ -1597,6 +1626,16 @@ def change_application_status(
     )
     db.commit()
 
+    # Realtime: nudge every other HR console to refetch (best-effort; the
+    # broadcast can never affect the status change that already committed).
+    background_tasks.add_task(
+        broadcast_candidate_status_changed,
+        application_id=app.id,
+        candidate_id=candidate_id,
+        old_status=previous,
+        new_status=result.new_status,
+    )
+
     # Fire-and-forget candidate email if HR opted in. Only the three
     # candidate-facing milestone statuses have templates today —
     # shortlisted, selected, rejected. Other transitions are internal
@@ -1624,9 +1663,7 @@ def change_application_status(
                     application_id=app.id, actor_id=user.id
                 )
         except Exception:  # pragma: no cover - never break the response
-            import logging
-
-            logging.getLogger(__name__).exception(
+            logger.exception(
                 "Status-change email dispatch failed"
             )
 
@@ -1646,6 +1683,7 @@ def change_application_status(
 def bulk_change_application_status(
     payload: BulkCandidateStatusChangeRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_permission(PERM_HR_CANDIDATES_STATUS_UPDATE)),
 ) -> BulkCandidateStatusChangeResult:
@@ -1809,6 +1847,18 @@ def bulk_change_application_status(
 
     db.commit()
 
+    # Realtime: nudge every other HR console to refetch for each row that
+    # actually moved (best-effort; never affects the committed result).
+    for row in rows:
+        if row.success:
+            background_tasks.add_task(
+                broadcast_candidate_status_changed,
+                application_id=row.application_id,
+                candidate_id=row.candidate_id,
+                old_status=row.old_status,
+                new_status=row.new_status,
+            )
+
     # Fire-and-forget email notifications for successful rows.
     if notify_keys:
         try:
@@ -1834,9 +1884,7 @@ def bulk_change_application_status(
                         application_id=app_id, actor_id=user.id
                     )
         except Exception:  # pragma: no cover - never break the response
-            import logging
-
-            logging.getLogger(__name__).exception(
+            logger.exception(
                 "Bulk-status email dispatch failed"
             )
 
@@ -2037,3 +2085,86 @@ def backfill_semantic_index(
     # actually needs — replace it with the integer.
     result["remaining_count"] = len(result.pop("remaining_to_visit"))
     return result
+
+
+# ---------------------------------------------------------------------------
+# CV download — replaces the legacy ``/api/v1/uploads/cvs/…`` StaticFiles
+# serving path. The candidate's primary CV lives on R2 (or local disk in
+# dev) under a key stored on ``CandidateDocument.file_path``; this
+# endpoint 302-redirects to a fresh pre-signed URL so HR can click
+# through without the bytes streaming through the FastAPI process.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{candidate_id}/cv")
+def download_candidate_cv(
+    candidate_id: int,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permission(PERM_HR_CV_DOWNLOAD)),  # noqa: ARG001 — guard
+) -> RedirectResponse:
+    """302 to a short-lived URL for the candidate's primary CV.
+
+    Looks up the candidate's primary ``CandidateDocument`` (or
+    the most recent one if no primary is flagged), resolves the
+    stored storage key, and asks the storage backend for a
+    pre-signed URL with a 10-minute TTL. On R2 that's a real
+    signed GET; on the local-disk backend it's the legacy
+    ``/api/v1/uploads/…`` URL the StaticFiles mount serves.
+
+    404s for unknown candidate, candidate with no documents, or
+    storage objects that no longer exist (e.g. mid-migration).
+
+    Kept around for server-side consumers / curl. The HR SPA opens
+    CVs via :func:`candidate_cv_url` instead because a plain
+    ``<a href>`` click can't carry the Bearer JWT into the new tab.
+    """
+    url, _ = _resolve_candidate_cv_url(db, candidate_id)
+    return RedirectResponse(url=url, status_code=302)
+
+
+@router.get("/{candidate_id}/cv-url")
+def candidate_cv_url(
+    candidate_id: int,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permission(PERM_HR_CV_DOWNLOAD)),  # noqa: ARG001 — guard
+) -> dict[str, object]:
+    """JSON sibling of :func:`download_candidate_cv` for the HR SPA.
+
+    Returns ``{"url": <signed URL>, "expires_in": <seconds>}``.
+    The HR frontend calls this via its authenticated API client
+    (which carries the Bearer JWT in headers), then
+    ``window.open``s the returned URL — opening the 302 endpoint
+    directly via ``<a href target="_blank">`` would lose the
+    JWT (it lives in localStorage, not a cookie) and the backend
+    would 401 before it ever reached storage.
+    """
+    url, expires_in = _resolve_candidate_cv_url(db, candidate_id)
+    return {"url": url, "expires_in": expires_in}
+
+
+def _resolve_candidate_cv_url(
+    db: Session, candidate_id: int, *, expires_in: int = 600
+) -> tuple[str, int]:
+    """Locate the candidate's primary CV and return a fresh signed URL.
+
+    Shared by ``/cv`` (302 redirect) and ``/cv-url`` (JSON). 404s
+    for unknown candidate, no CV on file, missing ``file_path``,
+    or storage objects that no longer exist.
+    """
+    from app.services.cv_storage import cv_download_url
+
+    candidate = db.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    docs = list(candidate.documents)
+    if not docs:
+        raise HTTPException(status_code=404, detail="No CV on file")
+    primary = next((d for d in docs if d.is_primary), docs[0])
+    if not primary.file_path:
+        raise HTTPException(status_code=404, detail="CV file_path missing on document")
+
+    try:
+        url = cv_download_url(primary.file_path, expires_in=expires_in)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="CV not available") from exc
+    return url, expires_in

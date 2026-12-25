@@ -16,16 +16,14 @@ from __future__ import annotations
 
 import hashlib
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.config import get_settings
 from app.core.database import get_db
+from app.models.marketing_qr import MarketingDivision
 from app.models.marketing import (
     CATALOGUE_READY,
     Catalogue,
@@ -34,6 +32,9 @@ from app.models.marketing import (
     OfferCampaign,
 )
 from app.schemas.marketing import (
+    BranchPage,
+    BranchSocialLinks,
+    BranchSummary,
     CampaignPublicDetail,
     CatalogueDetail,
     CatalogueViewLog,
@@ -41,6 +42,8 @@ from app.schemas.marketing import (
     OffersIndexCampaign,
     OffersIndexCatalogue,
 )
+from app.services.catalogue_processor import source_pdf_key
+from app.services.storage import get_storage
 
 
 router = APIRouter(prefix="/offers", tags=["Public - Offers & Catalogues"])
@@ -51,18 +54,32 @@ router = APIRouter(prefix="/offers", tags=["Public - Offers & Catalogues"])
 # ---------------------------------------------------------------------------
 
 
-def _active_campaign_clause():
-    """Filter for "campaign should currently appear in public listings"
-    — active flag set and (no end_date OR end_date in the future)."""
+def _publishable_campaign_clause():
+    """Filter for "campaign is publicly visible on the landing".
+
+    Includes EXPIRED campaigns intentionally — the landing renders
+    them with an "EXPIRED" badge so customers can still see past
+    promotions (and old share links don't 404). We only exclude:
+
+      * ``is_active = false`` — explicit admin hide.
+      * ``start_date > today`` — campaigns scheduled but not yet
+        live shouldn't leak before their reveal.
+
+    Use :func:`_is_expired` to compute the badge state per row.
+    """
     today = date.today()
     return and_(
         OfferCampaign.is_active.is_(True),
-        or_(OfferCampaign.end_date.is_(None), OfferCampaign.end_date >= today),
         or_(
             OfferCampaign.start_date.is_(None),
             OfferCampaign.start_date <= today,
         ),
     )
+
+
+def _is_expired(campaign: OfferCampaign) -> bool:
+    """``True`` when the campaign's end_date is strictly in the past."""
+    return campaign.end_date is not None and campaign.end_date < date.today()
 
 
 def _ready_catalogue_count_lookup(
@@ -127,6 +144,7 @@ def _to_index_card(
         is_featured=c.is_featured,
         is_killer_offer=c.is_killer_offer,
         is_flash_sale=c.is_flash_sale,
+        is_expired=_is_expired(c),
         catalogue_count=counts.get(c.id, 0),
         cover_image_url=covers.get(c.id),
     )
@@ -137,28 +155,119 @@ def _to_index_card(
 # ---------------------------------------------------------------------------
 
 
+
+def _catalogue_card(c: Catalogue) -> OffersIndexCatalogue:
+    """Map a Catalogue row to its public tile."""
+    return OffersIndexCatalogue(
+        slug=c.slug,
+        title=c.title,
+        description=c.description,
+        cover_image_url=c.cover_image_url,
+        page_count=c.page_count,
+        branch_name=c.division_name,
+        is_featured=c.is_featured,
+        created_at=c.created_at,
+    )
+
+
+def _branch_options(db: Session) -> list[BranchSummary]:
+    """Every publicly-visible branch, for the picker.
+
+    Sourced from the divisions table rather than distinct campaign
+    labels: the picker should list branches that *exist*, so a shopper
+    can reach a branch page even in a week when that branch happens to
+    have no campaign of its own.
+    """
+    rows = (
+        db.execute(
+            select(MarketingDivision)
+            .where(
+                MarketingDivision.is_active.is_(True),
+                MarketingDivision.is_public.is_(True),
+            )
+            .order_by(
+                MarketingDivision.sort_order.asc(),
+                MarketingDivision.name.asc(),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        BranchSummary(slug=d.slug, name=d.name, city=d.city) for d in rows
+    ]
+
+
+def _visible_to_branch(division_id: Optional[int]):
+    """Rows targeted at ``division_id`` OR at all branches.
+
+    The OR is the important half: a group-wide campaign belongs on
+    every branch page. Filtering strictly by branch would hide the
+    main weekly flyer from every store.
+    """
+    return or_(
+        OfferCampaign.division_id == division_id,
+        OfferCampaign.division_id.is_(None),
+    )
+
+
+def _catalogue_visible_to_branch(division_id: Optional[int]):
+    """Catalogue equivalent of :func:`_visible_to_branch`."""
+    return or_(
+        Catalogue.division_id == division_id,
+        Catalogue.division_id.is_(None),
+    )
+
+
 @router.get("", response_model=OffersIndex)
 def list_offers(
     db: Session = Depends(get_db),
-    branch: Optional[str] = Query(default=None, max_length=120),
+    branch: Optional[str] = Query(
+        default=None,
+        max_length=200,
+        description="Branch slug (preferred) or legacy free-text branch label.",
+    ),
     q: Optional[str] = Query(default=None, max_length=200),
+    killer: bool = Query(default=False, description="Only killer offers"),
+    featured: bool = Query(default=False, description="Only featured"),
+    flash: bool = Query(default=False, description="Only flash sales"),
+    include_expired: bool = Query(
+        default=True, description="Set false to hide finished campaigns"
+    ),
 ) -> OffersIndex:
     """Landing payload for the public ``/offers`` page.
 
-    Returns four bucketed lists (featured, killer, flash, all) plus
-    the distinct branch list for the filter chips. Inactive /
-    expired campaigns are excluded.
+    Returns the bucketed carousels (featured / killer / flash), the
+    full campaign list, every ready catalogue, and the branch picker
+    options.
+
+    Expired campaigns are included by default and badged client-side —
+    old share links shouldn't 404, and last month's flyer is still
+    interesting. ``include_expired=false`` powers the "Active only"
+    filter chip.
     """
+    division = _lookup_branch(db, branch)
+
     stmt = (
         select(OfferCampaign)
-        .where(_active_campaign_clause())
+        .where(_publishable_campaign_clause())
         .order_by(
             OfferCampaign.sort_order.asc(),
             desc(OfferCampaign.created_at),
         )
     )
     if branch:
-        stmt = stmt.where(OfferCampaign.branch == branch)
+        if division is not None:
+            # Structured match, plus all-branch campaigns, plus the
+            # legacy text label so pre-migration rows still filter.
+            stmt = stmt.where(
+                or_(
+                    _visible_to_branch(division.id),
+                    func.lower(OfferCampaign.branch) == division.name.lower(),
+                )
+            )
+        else:
+            stmt = stmt.where(OfferCampaign.branch == branch)
     if q:
         needle = f"%{q.strip().lower()}%"
         stmt = stmt.where(
@@ -167,27 +276,39 @@ def list_offers(
                 func.lower(OfferCampaign.description).like(needle),
             )
         )
+    if killer:
+        stmt = stmt.where(OfferCampaign.is_killer_offer.is_(True))
+    if featured:
+        stmt = stmt.where(OfferCampaign.is_featured.is_(True))
+    if flash:
+        stmt = stmt.where(OfferCampaign.is_flash_sale.is_(True))
 
-    campaigns = db.execute(stmt).scalars().all()
+    campaigns = db.execute(stmt).scalars().unique().all()
     ids = [c.id for c in campaigns]
     counts = _ready_catalogue_count_lookup(db, ids)
     covers = _cover_image_lookup(db, ids)
 
     cards = [_to_index_card(c, counts, covers) for c in campaigns]
-    # Only surface campaigns that have at least one ready catalogue —
-    # an empty campaign is a draft, not something the public should
-    # land on. Admins can flip is_active=false to fully hide instead.
+    # A campaign with no rendered catalogue is a draft, not something
+    # to land a customer on.
     cards = [c for c in cards if c.catalogue_count > 0]
+    if not include_expired:
+        cards = [c for c in cards if not c.is_expired]
 
-    featured = [c for c in cards if c.is_featured]
-    killer = [c for c in cards if c.is_killer_offer]
-    flash = [c for c in cards if c.is_flash_sale]
+    # Active first, expired at the bottom — keeps the first fold on
+    # what's live without losing the archive.
+    cards.sort(key=lambda c: (c.is_expired, 0))
 
-    # Every active+ready catalogue — regardless of campaign attachment.
-    # The previous "standalone only" filter caused the landing to look
-    # empty whenever a campaign existed but had the wrong date window
-    # or was set inactive. Surfacing every catalogue here means the
-    # landing always has content as long as one catalogue has rendered.
+    # Highlighted carousels are for CURRENT promos only; an expired
+    # flash sale would mislead.
+    featured_cards = [c for c in cards if c.is_featured and not c.is_expired]
+    killer_cards = [c for c in cards if c.is_killer_offer and not c.is_expired]
+    flash_cards = [c for c in cards if c.is_flash_sale and not c.is_expired]
+
+    # Every active+ready catalogue, independent of campaign attachment.
+    # This is what guarantees the landing has content whenever a flyer
+    # has rendered — a catalogue with no campaign, or whose campaign
+    # has the wrong date window, still reaches the customer.
     catalogue_stmt = (
         select(Catalogue)
         .where(
@@ -201,6 +322,10 @@ def list_offers(
         )
         .limit(48)
     )
+    if branch and division is not None:
+        catalogue_stmt = catalogue_stmt.where(
+            _catalogue_visible_to_branch(division.id)
+        )
     if q:
         needle = f"%{q.strip().lower()}%"
         catalogue_stmt = catalogue_stmt.where(
@@ -210,28 +335,191 @@ def list_offers(
             )
         )
     all_catalogues = [
-        OffersIndexCatalogue(
-            slug=c.slug,
-            title=c.title,
-            description=c.description,
-            cover_image_url=c.cover_image_url,
-            page_count=c.page_count,
-        )
-        for c in db.execute(catalogue_stmt).scalars()
+        _catalogue_card(c) for c in db.execute(catalogue_stmt).scalars().unique()
     ]
 
-    # Branch facet — pull every distinct branch from the surfaced
-    # campaign set so the filter only shows options that actually
-    # have content.
-    branches = sorted({c.branch for c in cards if c.branch})
-
     return OffersIndex(
-        featured=featured[:8],
-        killer_offers=killer[:8],
-        flash_sales=flash[:8],
+        featured=featured_cards[:8],
+        killer_offers=killer_cards[:8],
+        flash_sales=flash_cards[:8],
         all_campaigns=cards,
         all_catalogues=all_catalogues,
-        branches=branches,
+        branches=_branch_options(db),
+    )
+
+
+def _lookup_branch(
+    db: Session, branch: Optional[str]
+) -> Optional[MarketingDivision]:
+    """Resolve a branch filter value to a division row, if it is one.
+
+    Accepts the slug (what the picker sends) and falls back to a
+    case-insensitive name match so a hand-typed or legacy label still
+    resolves. ``None`` when the value matches no branch — the caller
+    then treats it as a legacy free-text filter.
+    """
+    if not branch:
+        return None
+    cleaned = branch.strip().lower()
+    return db.execute(
+        select(MarketingDivision).where(
+            or_(
+                MarketingDivision.slug == cleaned,
+                func.lower(MarketingDivision.name) == cleaned,
+            )
+        )
+    ).scalars().first()
+
+
+@router.get("/branches", response_model=list[BranchSummary])
+def list_branches(db: Session = Depends(get_db)) -> list[BranchSummary]:
+    """Public branch picker options.
+
+    Declared before ``/{slug}`` so the literal path wins the route
+    match — otherwise "branches" would be read as a campaign slug.
+    """
+    return _branch_options(db)
+
+
+@router.get("/branch/{slug}/location-qr.png")
+def branch_location_qr(slug: str, db: Session = Depends(get_db)) -> Response:
+    """Branded QR encoding this branch's map link.
+
+    Sits next to the address on the storefront so the page works as a
+    shareable artifact: screenshot it, print it, put it on a poster,
+    and the code still opens directions. Encodes ``maps_url``
+    directly rather than routing through ``/q/`` — a map link is a
+    fixed physical fact about the store, not marketing content anyone
+    will want to re-point later, so the indirection would buy nothing.
+
+    404s when the branch has no map link; the page only renders the
+    image when ``maps_url`` is set, so this is the defensive case.
+    """
+    from app.core.config import get_settings
+    from app.services.qr_codes import build_catalogue_qr
+
+    cleaned = (slug or "").strip().lower()
+    division = db.execute(
+        select(MarketingDivision).where(MarketingDivision.slug == cleaned)
+    ).scalars().first()
+    if (
+        division is None
+        or not division.is_active
+        or not division.is_public
+        or not division.maps_url
+    ):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    png = build_catalogue_qr(
+        division.maps_url,
+        logo_bytes=_division_logo_bytes(get_settings(), division),
+        size_px=512,
+    )
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={
+            # Public and long-lived: a branch's map link effectively
+            # never changes, and this is served to every visitor.
+            "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+        },
+    )
+
+
+def _division_logo_bytes(settings, division: MarketingDivision):
+    """Centre badge for the location QR — reuses the admin resolver."""
+    from app.api.endpoints.admin_marketing_qr import _resolve_division_logo_bytes
+
+    return _resolve_division_logo_bytes(settings, division)
+
+
+@router.get("/branch/{slug}", response_model=BranchPage)
+def get_branch_page(slug: str, db: Session = Depends(get_db)) -> BranchPage:
+    """Storefront payload for one branch.
+
+    This is where a QR code with no target sends its scans, so it must
+    always be worth landing on: it lists the branch's own campaigns
+    AND the group-wide ones, so the page has content even for a branch
+    that runs no exclusive promotions.
+    """
+    cleaned = (slug or "").strip().lower()
+    division = db.execute(
+        select(MarketingDivision).where(MarketingDivision.slug == cleaned)
+    ).scalars().first()
+    if division is None or not division.is_active or not division.is_public:
+        raise HTTPException(status_code=404, detail="Branch not found")
+
+    campaign_rows = (
+        db.execute(
+            select(OfferCampaign)
+            .where(
+                _publishable_campaign_clause(),
+                or_(
+                    _visible_to_branch(division.id),
+                    func.lower(OfferCampaign.branch) == division.name.lower(),
+                ),
+            )
+            .order_by(
+                OfferCampaign.sort_order.asc(), desc(OfferCampaign.created_at)
+            )
+        )
+        .scalars()
+        .unique()
+        .all()
+    )
+    ids = [c.id for c in campaign_rows]
+    counts = _ready_catalogue_count_lookup(db, ids)
+    covers = _cover_image_lookup(db, ids)
+    cards = [_to_index_card(c, counts, covers) for c in campaign_rows]
+    cards = [c for c in cards if c.catalogue_count > 0]
+    cards.sort(key=lambda c: (c.is_expired, 0))
+
+    catalogues = (
+        db.execute(
+            select(Catalogue)
+            .where(
+                Catalogue.is_active.is_(True),
+                Catalogue.processing_status == CATALOGUE_READY,
+                _catalogue_visible_to_branch(division.id),
+            )
+            .order_by(
+                Catalogue.is_featured.desc(),
+                Catalogue.sort_order.asc(),
+                desc(Catalogue.created_at),
+            )
+            .limit(48)
+        )
+        .scalars()
+        .unique()
+        .all()
+    )
+
+    others = [b for b in _branch_options(db) if b.slug != division.slug]
+
+    return BranchPage(
+        slug=division.slug,
+        name=division.name,
+        city=division.city,
+        description=division.description,
+        logo_url=division.logo_url,
+        hero_image_url=division.hero_image_url,
+        address=division.address,
+        phone=division.phone,
+        email=division.email,
+        whatsapp=division.whatsapp,
+        opening_hours=division.opening_hours,
+        maps_url=division.maps_url,
+        social=BranchSocialLinks(
+            facebook=division.facebook_url,
+            instagram=division.instagram_url,
+            tiktok=division.tiktok_url,
+            youtube=division.youtube_url,
+            snapchat=division.snapchat_url,
+            x=division.x_url,
+        ),
+        campaigns=cards,
+        catalogues=[_catalogue_card(c) for c in catalogues],
+        other_branches=others,
     )
 
 
@@ -275,6 +563,7 @@ def get_campaign_detail(
         branch=campaign.branch,
         start_date=campaign.start_date,
         end_date=campaign.end_date,
+        is_expired=_is_expired(campaign),
         meta_title=campaign.meta_title,
         meta_description=campaign.meta_description,
         catalogues=[_serialize_catalogue(c) for c in catalogues],
@@ -337,8 +626,16 @@ def log_catalogue_view(
 def download_catalogue_pdf(
     catalogue_id: int,
     db: Session = Depends(get_db),
-) -> FileResponse:
-    """Stream the original PDF. Increments download_count."""
+) -> Response:
+    """Serve the original PDF and increment ``download_count``.
+
+    Fetches the bytes via the storage backend under the same
+    deterministic key the catalogue processor wrote to, so the
+    endpoint works against R2 just as well as a local-disk install.
+    Pre-R2 this did ``catalogue.pdf_url.split('/api/v1/uploads/')``
+    + ``Path.read_bytes`` — which 404s as soon as ``pdf_url`` is an
+    R2 ``https://…`` URL.
+    """
     catalogue = db.get(Catalogue, catalogue_id)
     if catalogue is None or not catalogue.is_active:
         raise HTTPException(status_code=404, detail="Catalogue not found")
@@ -347,25 +644,35 @@ def download_catalogue_pdf(
             status_code=404, detail="PDF not available for this catalogue."
         )
 
-    # The pdf_url is a public URL like /api/v1/uploads/catalogues/<id>/source.pdf
-    # — resolve it back to the on-disk path. The uploads mount is rooted
-    # at settings.upload_dir.
-    settings = get_settings()
-    relative = catalogue.pdf_url.split("/api/v1/uploads/", 1)[-1]
-    path = Path(settings.upload_dir) / relative
-    if not path.exists():
+    try:
+        pdf_bytes = get_storage().download_sync(source_pdf_key(catalogue.id))
+    except FileNotFoundError as exc:
         raise HTTPException(
-            status_code=404, detail="PDF file missing on disk."
-        )
+            status_code=404, detail="PDF file missing from storage."
+        ) from exc
 
     catalogue.download_count += 1
     db.commit()
 
-    filename = catalogue.pdf_original_filename or f"{catalogue.slug}.pdf"
-    return FileResponse(
-        path=str(path),
+    # ``pdf_original_filename`` is the upload-time name, which the
+    # admin chose; fall back to ``{slug}.pdf`` so the user-facing
+    # save-as dialog always has something meaningful.
+    raw_filename = catalogue.pdf_original_filename or f"{catalogue.slug}.pdf"
+    # Strip control characters + double-quotes that would break the
+    # ``Content-Disposition`` quoted-string. Replace anything outside
+    # ASCII with an underscore so we never emit an invalid header
+    # value — browsers tolerate the substitution and the user can
+    # rename on save.
+    safe_filename = "".join(
+        ch if 32 <= ord(ch) < 127 and ch != '"' else "_"
+        for ch in raw_filename
+    )
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        filename=filename,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+        },
     )
 
 

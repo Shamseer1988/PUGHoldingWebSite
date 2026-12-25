@@ -24,6 +24,43 @@ export interface NamedCount {
   count: number;
 }
 
+// ---------------------------------------------------------------------------
+// Phase C-3 — Recruitment analytics
+// ---------------------------------------------------------------------------
+
+export interface DailyCount {
+  date: string; // YYYY-MM-DD
+  count: number;
+}
+
+export interface SourceMetric {
+  source: string;
+  total: number;
+  shortlisted: number;
+  offers_issued: number;
+  joined: number;
+}
+
+export interface TimeToHireBySource {
+  source: string;
+  avg_days: number | null;
+  sample_size: number;
+}
+
+export interface TimeToHireSummary {
+  overall_avg_days: number | null;
+  sample_size: number;
+  by_source: TimeToHireBySource[];
+}
+
+export interface RecruitmentAnalytics {
+  window_days: number;
+  daily_applications: DailyCount[];
+  funnel_conversion: FunnelStage[];
+  source_breakdown: SourceMetric[];
+  time_to_hire: TimeToHireSummary;
+}
+
 export type InterviewMode = "online" | "phone" | "in_person";
 
 export interface InterviewSummary {
@@ -79,6 +116,7 @@ export interface Offer {
   offer_letter_number: string | null;
   attachment_url: string | null;
   remarks: string | null;
+  letter_body: string | null;
 
   // Lifecycle
   status: OfferStatus | string;
@@ -161,6 +199,24 @@ export interface OfferUpdatePayload {
   offer_letter_number?: string | null;
   attachment_url?: string | null;
   remarks?: string | null;
+  letter_body?: string | null;
+}
+
+export interface OfferLetterTemplate {
+  id: number;
+  name: string;
+  description: string | null;
+  body: string;
+  is_active: boolean;
+  is_default: boolean;
+  created_by_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfferMergeField {
+  token: string;
+  label: string;
 }
 
 export interface OfferSummary {
@@ -180,6 +236,15 @@ export interface DashboardSummary {
   candidates_by_department: NamedCount[];
   pending_interviews: InterviewSummary[];
   pending_offers: OfferSummary[];
+}
+
+// Per-status counts powering the clickable dashboard KPI cards.
+export interface StageCounts {
+  application: Record<string, number>;
+  offer_status: Record<string, number>;
+  offer_joining: Record<string, number>;
+  joining_this_month: number;
+  generated_at: string;
 }
 
 // Job openings -----------------------------------------------------------
@@ -528,9 +593,11 @@ export interface AIReviewGenerateResult {
 export interface AISettings {
   id: number;
   mode: "disabled" | "mock" | "live";
+  provider: "azure" | "openai_compatible" | "ollama" | null;
   azure_endpoint: string | null;
   azure_deployment: string | null;
   azure_api_version: string | null;
+  base_url: string | null;
   model_name: string | null;
   temperature: number;
   max_output_tokens: number;
@@ -542,6 +609,10 @@ export interface AISettings {
   updated_at: string | null;
   has_azure_api_key: boolean;
   effective_mode: string | null;
+  // Multi-provider diagnostics resolved server-side.
+  effective_provider: string | null;
+  has_api_key: boolean;
+  requires_api_key: boolean;
 }
 
 // Phase 17 — public Ask-PUG-AI logs --------------------------------------
@@ -577,6 +648,137 @@ export interface CandidateApplicationSummary {
   interview_count: number;
   next_interview_at: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// HR Phase 2 — assessment workflow
+// ---------------------------------------------------------------------------
+
+export type AssessmentInviteStatus =
+  | "pending"
+  | "sent"
+  | "opened"
+  | "submitted"
+  | "expired"
+  | "cancelled";
+
+export interface AssessmentChoice {
+  id: number;
+  text: string;
+  order_index: number;
+  is_correct: boolean;
+}
+
+export type AssessmentQuestionType =
+  | "short_text"
+  | "long_text"
+  | "date"
+  | "checkbox"
+  | "single_choice"
+  | "multi_choice"
+  | "attachment";
+
+export interface AssessmentQuestion {
+  id: number;
+  text: string;
+  type: AssessmentQuestionType | string;
+  help_text: string | null;
+  is_required: boolean;
+  config: Record<string, unknown>;
+  order_index: number;
+  points: number;
+  choices: AssessmentChoice[];
+}
+
+export interface AssessmentSummary {
+  id: number;
+  job_opening_id: number;
+  title: string;
+  is_active: boolean;
+  time_limit_minutes: number | null;
+  passing_score: number | null;
+  created_at: string;
+  updated_at: string;
+  question_count: number;
+  invite_count: number;
+  submission_count: number;
+}
+
+export interface Assessment {
+  id: number;
+  job_opening_id: number;
+  title: string;
+  instructions: string | null;
+  time_limit_minutes: number | null;
+  passing_score: number | null;
+  is_active: boolean;
+  created_by_id: number | null;
+  created_at: string;
+  updated_at: string;
+  questions: AssessmentQuestion[];
+  total_points: number;
+  invite_count: number;
+  submission_count: number;
+}
+
+export interface AssessmentInvite {
+  id: number;
+  assessment_id: number;
+  candidate_id: number;
+  application_id: number | null;
+  token: string;
+  status: AssessmentInviteStatus;
+  sent_at: string | null;
+  opened_at: string | null;
+  submitted_at: string | null;
+  expires_at: string | null;
+  verified_identity_field: string | null;
+  sent_by_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssessmentSubmission {
+  id: number;
+  invite_id: number;
+  started_at: string;
+  submitted_at: string | null;
+  score: number | null;
+  max_score: number | null;
+  passed: boolean | null;
+  answers: Array<{
+    id: number;
+    question_id: number;
+    selected_choice_ids: number[];
+    is_correct: boolean | null;
+  }>;
+}
+
+
+export interface AssessmentSubmissionListItem {
+  invite_id: number;
+  submission_id: number;
+  candidate_id: number;
+  candidate_name: string;
+  candidate_email: string | null;
+  application_id: number | null;
+  assessment_id: number;
+  assessment_title: string;
+  job_opening_id: number | null;
+  job_title: string | null;
+  invite_status: string;
+  submitted_at: string | null;
+  score: number | null;
+  max_score: number | null;
+  passed: boolean | null;
+}
+
+export interface AssessmentSubmissionListResponse {
+  items: AssessmentSubmissionListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
 
 export interface CandidateStatusHistoryEntry {
   id: number;

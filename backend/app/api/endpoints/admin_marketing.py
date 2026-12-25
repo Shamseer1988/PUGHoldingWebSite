@@ -24,9 +24,14 @@ website-scope guard) AND one of the marketing permission keys.
 """
 from __future__ import annotations
 
-import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
+
+# Phase A-4: this file is one of the demonstration sites for the new
+# structured-logging helper. Replace ``logging.getLogger`` with
+# ``get_logger`` so every log line the marketing surface emits carries
+# the structured fields the rest of the stack already does.
+from app.core.logging_config import get_logger
 
 from fastapi import (
     APIRouter,
@@ -45,15 +50,20 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.auth.dependencies import (
     get_request_context,
+    require_any_permission,
     require_permission,
     require_website_admin,
 )
 from app.auth.permissions import (
     PERM_MARKETING_CAMPAIGNS_MANAGE,
+    PERM_MARKETING_CAMPAIGNS_READ,
     PERM_MARKETING_CATALOGUES_MANAGE,
+    PERM_MARKETING_CATALOGUES_READ,
+    PERM_MARKETING_DASHBOARD_VIEW,
 )
 from app.core.database import get_db
 from app.models.auth import User
+from app.models.marketing_qr import MarketingDivision
 from app.models.marketing import (
     CATALOGUE_PENDING,
     Catalogue,
@@ -77,15 +87,36 @@ from app.schemas.marketing import (
     MarketingDashboardTopCatalogue,
     ReconcileCountersResult,
 )
-from app.services.audit_log import record_audit
-from app.services.catalogue_processor import (
-    CatalogueProcessingError,
-    delete_catalogue_files,
-    process_catalogue,
+# Dependency aliases — GETs accept either the manage key or the
+# narrower read key so a "Marketing Viewer" role can browse without
+# being granted write access. The dashboard accepts any marketing
+# key (including dashboard:view) because analytics is the safest
+# surface to expose to non-CRUD analysts.
+_CAMPAIGNS_VIEWER = require_any_permission(
+    PERM_MARKETING_CAMPAIGNS_READ, PERM_MARKETING_CAMPAIGNS_MANAGE
+)
+_CATALOGUES_VIEWER = require_any_permission(
+    PERM_MARKETING_CATALOGUES_READ, PERM_MARKETING_CATALOGUES_MANAGE
+)
+_DASHBOARD_VIEWER = require_any_permission(
+    PERM_MARKETING_DASHBOARD_VIEW,
+    PERM_MARKETING_CAMPAIGNS_READ,
+    PERM_MARKETING_CAMPAIGNS_MANAGE,
+    PERM_MARKETING_CATALOGUES_READ,
+    PERM_MARKETING_CATALOGUES_MANAGE,
 )
 
 
-logger = logging.getLogger(__name__)
+from app.services.audit_log import record_audit
+from app.services.catalogue_processor import (
+    CatalogueProcessingError,
+    delete_catalogue_assets,
+    process_catalogue,
+    source_pdf_key,
+)
+
+
+logger = get_logger(__name__)
 
 
 router = APIRouter(
@@ -157,8 +188,74 @@ def _catalogue_counts(db: Session, campaign_ids: list[int]) -> dict[int, int]:
     return {cid: int(n) for cid, n in rows}
 
 
+# ---------------------------------------------------------------------------
+# Branch (division) targeting helpers
+# ---------------------------------------------------------------------------
+
+
+# ``0`` is the client's "clear this back to all branches" sentinel. A
+# PATCH schema can't distinguish "field omitted" from "field set to
+# null" — both arrive as ``None`` — so the API takes 0 to mean NULL.
+DIVISION_CLEAR_SENTINEL = 0
+
+
+def _resolve_division_id(
+    db: Session, value: Optional[int]
+) -> tuple[bool, Optional[int]]:
+    """Validate an incoming ``division_id``.
+
+    Returns ``(should_write, resolved_value)``:
+
+      * ``(False, None)``  — field omitted, leave the row alone.
+      * ``(True, None)``   — explicit clear (sentinel 0) → all branches.
+      * ``(True, id)``     — targeted at a real, existing division.
+
+    A non-existent id is a 400 rather than a silent NULL: quietly
+    widening a campaign from one branch to all of them is the kind of
+    mistake that publishes the wrong prices to the wrong store.
+    """
+    if value is None:
+        return (False, None)
+    if value == DIVISION_CLEAR_SENTINEL:
+        return (True, None)
+    exists = db.execute(
+        select(MarketingDivision.id).where(MarketingDivision.id == value)
+    ).first()
+    if exists is None:
+        raise HTTPException(
+            status_code=400, detail=f"Division {value} does not exist."
+        )
+    return (True, value)
+
+
+def _assert_slug_free_of_division(db: Session, slug: Optional[str]) -> None:
+    """Reject a campaign slug that would shadow a branch storefront.
+
+    Both live under ``/offers/{slug}`` and the public route resolves
+    campaigns first, so a campaign called "al-khor" would make the Al
+    Khor branch page unreachable — including for every QR code that
+    falls back to it. Cheaper to block at write time than to debug a
+    branch page that silently stopped existing.
+    """
+    if not slug:
+        return
+    clash = db.execute(
+        select(MarketingDivision.slug).where(MarketingDivision.slug == slug)
+    ).first()
+    if clash is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"'{slug}' is already a branch page URL (/offers/{slug}). "
+                "Pick a different campaign slug so the branch page stays reachable."
+            ),
+        )
+
+
 def _serialize_campaign(
-    c: OfferCampaign, *, catalogue_counts: Optional[dict[int, int]] = None
+    c: OfferCampaign,
+    *,
+    catalogue_counts: Optional[dict[int, int]] = None,
 ) -> CampaignRead:
     return CampaignRead(
         id=c.id,
@@ -167,6 +264,8 @@ def _serialize_campaign(
         description=c.description,
         banner_image_url=c.banner_image_url,
         theme_color=c.theme_color,
+        division_id=c.division_id,
+        division_name=c.division_name,
         branch=c.branch,
         start_date=c.start_date,
         end_date=c.end_date,
@@ -192,7 +291,7 @@ def _serialize_campaign(
 @router.get("/campaigns", response_model=List[CampaignRead])
 def list_campaigns(
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CAMPAIGNS_MANAGE)),
+    actor: User = Depends(_CAMPAIGNS_VIEWER),
     include_inactive: bool = Query(default=True),
     branch: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None, max_length=200),
@@ -236,12 +335,16 @@ def create_campaign(
             status_code=409, detail=f"A campaign with slug '{payload.slug}' already exists."
         )
 
+    _assert_slug_free_of_division(db, payload.slug)
+    _, division_id = _resolve_division_id(db, payload.division_id)
+
     row = OfferCampaign(
         slug=payload.slug,
         title=payload.title.strip(),
         description=(payload.description or "").strip() or None,
         banner_image_url=payload.banner_image_url or None,
         theme_color=payload.theme_color,
+        division_id=division_id,
         branch=(payload.branch or "").strip() or None,
         start_date=payload.start_date,
         end_date=payload.end_date,
@@ -274,7 +377,7 @@ def create_campaign(
 def get_campaign(
     campaign_id: int,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CAMPAIGNS_MANAGE)),
+    actor: User = Depends(_CAMPAIGNS_VIEWER),
 ) -> CampaignRead:
     row = _campaign_or_404(db, campaign_id)
     counts = _catalogue_counts(db, [row.id])
@@ -302,6 +405,16 @@ def update_campaign(
         ).scalar_one_or_none()
         if conflict is not None:
             raise HTTPException(status_code=409, detail="Slug already in use.")
+        _assert_slug_free_of_division(db, updates["slug"])
+
+    # Branch targeting — translate the clear-sentinel and reject ids
+    # that don't exist before the generic setattr loop writes them.
+    if "division_id" in updates:
+        should_write, resolved = _resolve_division_id(db, updates["division_id"])
+        if should_write:
+            updates["division_id"] = resolved
+        else:
+            updates.pop("division_id")
 
     changed: list[str] = []
     for key, value in updates.items():
@@ -356,7 +469,7 @@ def delete_campaign(
 @router.get("/catalogues", response_model=List[CatalogueRead])
 def list_catalogues(
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
+    actor: User = Depends(_CATALOGUES_VIEWER),
     campaign_id: Optional[int] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     search: Optional[str] = Query(default=None, max_length=200),
@@ -394,6 +507,9 @@ def upload_catalogue(
     title: str = Form(...),
     description: Optional[str] = Form(default=None),
     campaign_id: Optional[int] = Form(default=None),
+    # Branch targeting, independent of the campaign's. Omitted / 0 =
+    # all branches. See ``_resolve_division_id``.
+    division_id: Optional[int] = Form(default=None),
     is_active: bool = Form(default=True),
     is_featured: bool = Form(default=False),
     sort_order: int = Form(default=0),
@@ -426,6 +542,7 @@ def upload_catalogue(
         )
     if campaign_id is not None:
         _campaign_or_404(db, campaign_id)
+    _, resolved_division_id = _resolve_division_id(db, division_id)
 
     # Read the upload synchronously (this endpoint is ``def``, so
     # FastAPI runs it on the threadpool).
@@ -440,6 +557,7 @@ def upload_catalogue(
 
     row = Catalogue(
         campaign_id=campaign_id,
+        division_id=resolved_division_id,
         slug=slug_norm,
         title=title.strip(),
         description=(description or "").strip() or None,
@@ -496,7 +614,7 @@ def upload_catalogue(
 def get_catalogue(
     catalogue_id: int,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
+    actor: User = Depends(_CATALOGUES_VIEWER),
 ) -> CatalogueDetail:
     row = db.execute(
         select(Catalogue)
@@ -530,6 +648,12 @@ def update_catalogue(
         updates["slug"] = slug_norm
     if "campaign_id" in updates and updates["campaign_id"] is not None:
         _campaign_or_404(db, updates["campaign_id"])
+    if "division_id" in updates:
+        should_write, resolved = _resolve_division_id(db, updates["division_id"])
+        if should_write:
+            updates["division_id"] = resolved
+        else:
+            updates.pop("division_id")
 
     changed: list[str] = []
     for key, value in updates.items():
@@ -563,6 +687,10 @@ def delete_catalogue(
     row = _catalogue_or_404(db, catalogue_id)
     cid = row.id
     slug = row.slug
+    # Capture the page count BEFORE we drop the row — once the cascade
+    # fires we can't recover it, but the storage cleanup needs it to
+    # know which page keys to walk.
+    page_count = row.page_count
     _audit(
         db,
         actor,
@@ -570,15 +698,18 @@ def delete_catalogue(
         action="marketing.catalogue.delete",
         target_type="catalogue",
         target_id=row.id,
-        details={"slug": slug, "page_count": row.page_count},
+        details={"slug": slug, "page_count": page_count},
     )
     db.delete(row)
     db.commit()
-    # Best-effort filesystem cleanup AFTER the row is gone.
+    # Best-effort storage cleanup AFTER the row is gone — works for
+    # both local-disk and R2 backends via deterministic keys.
     try:
-        delete_catalogue_files(cid)
+        delete_catalogue_assets(cid, page_count)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to clean files for catalogue %s: %s", cid, exc)
+        logger.warning(
+            "Failed to clean storage for catalogue %s: %s", cid, exc
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -593,28 +724,27 @@ def reprocess_catalogue(
 ) -> CatalogueDetail:
     """Re-render an existing catalogue's PDF.
 
-    Reads the stored source.pdf back from disk and runs it through
-    the processor again — useful after tuning render quality or
-    recovering a failed initial upload without re-uploading the file.
+    Pulls the stored source.pdf back from the storage backend (R2 or
+    local disk) under the same deterministic key the processor wrote
+    it to, then runs it through the processor again. Useful after
+    tuning render quality or recovering a failed initial upload
+    without re-uploading the file.
     """
-    from pathlib import Path
-
-    from app.core.config import get_settings
+    from app.services.storage import get_storage
 
     row = _catalogue_or_404(db, catalogue_id)
-    settings = get_settings()
-    relative = (row.pdf_url or "").split("/api/v1/uploads/", 1)[-1]
-    pdf_path = Path(settings.upload_dir) / relative if relative else None
-    if pdf_path is None or not pdf_path.exists():
+    try:
+        pdf_bytes = get_storage().download_sync(source_pdf_key(row.id))
+    except FileNotFoundError as exc:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Original PDF is missing on disk — re-upload the catalogue."
+                "Original PDF is missing from storage — re-upload the catalogue."
             ),
-        )
+        ) from exc
 
     try:
-        result = process_catalogue(db, row, pdf_path.read_bytes())
+        result = process_catalogue(db, row, pdf_bytes)
     except CatalogueProcessingError as exc:
         _audit(
             db,
@@ -646,7 +776,7 @@ def reprocess_catalogue(
 def catalogue_qr_code(
     catalogue_id: int,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
+    actor: User = Depends(_CATALOGUES_VIEWER),
 ) -> Response:
     """Generate a branded PNG QR code for the catalogue's public URL.
 
@@ -659,8 +789,6 @@ def catalogue_qr_code(
     never the backend's own host — so the QR resolves when scanned
     from a phone outside the local network.
     """
-    from pathlib import Path
-
     from app.core.config import get_settings
     from app.services.qr_codes import build_catalogue_qr
 
@@ -669,10 +797,11 @@ def catalogue_qr_code(
     site_url = settings.public_site_url.rstrip("/")
     public_url = f"{site_url}/offers/catalogues/{row.slug}"
 
-    # Logo lookup order: per-catalogue upload → global brand logo
-    # → "PUG" monogram fallback inside the QR service.
-    logo_path = _resolve_qr_logo_path(settings, row)
-    png_bytes = build_catalogue_qr(public_url, logo_path=logo_path)
+    # Logo lookup order: per-catalogue upload (via storage backend)
+    # → global brand logo on disk → "PUG" monogram fallback inside
+    # the QR service.
+    logo_bytes = _resolve_qr_logo_bytes(settings, row)
+    png_bytes = build_catalogue_qr(public_url, logo_bytes=logo_bytes)
 
     safe_slug = "".join(
         ch if ch.isalnum() or ch in "-_" else "-" for ch in row.slug
@@ -690,34 +819,81 @@ def catalogue_qr_code(
     )
 
 
-def _resolve_qr_logo_path(settings, catalogue: Catalogue):
+# Per-catalogue QR logo storage keys live under ``qr-logos/{id}{ext}``.
+# We brute-force the same five extensions for cleanup so we never
+# need a prefix-list call against R2 — at most five deletes per
+# upload/delete operation.
+_QR_LOGO_EXTENSIONS = (".png", ".jpg", ".jpeg", ".svg", ".webp")
+
+
+def _qr_logo_storage_key(catalogue_id: int, ext: str) -> str:
+    return f"qr-logos/{catalogue_id}{ext}"
+
+
+def _qr_logo_key_from_url(url: str) -> Optional[str]:
+    """Recover the storage key from whatever URL form the row carries.
+
+    Works for both backend URL shapes:
+
+        local : ``/api/v1/uploads/qr-logos/42.png``
+        R2    : ``https://media.example.com/qr-logos/42.png``
+
+    Returns ``None`` if the URL doesn't contain a ``/qr-logos/``
+    segment — that means an old / unexpected layout and we'd rather
+    skip the lookup than guess.
+    """
+    if not url:
+        return None
+    marker = "/qr-logos/"
+    idx = url.find(marker)
+    if idx < 0:
+        return None
+    return "qr-logos/" + url[idx + len(marker):]
+
+
+def _resolve_qr_logo_bytes(settings, catalogue: Catalogue) -> Optional[bytes]:
     """Resolve which logo image, if any, to stamp into the QR centre.
 
     Preference order:
-      1. ``catalogue.qr_logo_url`` (uploaded by admin per catalogue)
-      2. ``uploads/brand-logo.png`` or ``uploads/logo.png`` (global)
+      1. ``catalogue.qr_logo_url`` (per-catalogue upload, fetched
+         via the storage backend so R2-hosted logos work).
+      2. ``uploads/brand-logo.png`` or ``uploads/logo.png`` (global
+         operator fallback, always read off local disk because it's
+         a deploy-time file rather than CMS content).
       3. ``None`` — the QR service falls back to a ``PUG`` text badge.
     """
     from pathlib import Path
 
-    upload_dir = Path(settings.upload_dir)
+    from app.services.storage import get_storage
 
     if catalogue.qr_logo_url:
-        # Stored as e.g. ``/api/v1/uploads/qr-logos/42.png`` — peel
-        # off the mount prefix so we can resolve a filesystem path.
-        rel = catalogue.qr_logo_url
-        marker = "/uploads/"
-        idx = rel.find(marker)
-        if idx >= 0:
-            rel = rel[idx + len(marker):]
-        candidate = upload_dir / rel
-        if candidate.exists():
-            return candidate
+        key = _qr_logo_key_from_url(catalogue.qr_logo_url)
+        if key:
+            try:
+                return get_storage().download_sync(key)
+            except FileNotFoundError:
+                # Logo row carries a URL but the bytes are gone —
+                # fall through to the global default rather than
+                # 500ing the QR endpoint.
+                logger.warning(
+                    "qr_logo missing from storage", key=key, catalogue_id=catalogue.id
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "qr_logo fetch failed",
+                    key=key,
+                    catalogue_id=catalogue.id,
+                    error=str(exc),
+                )
 
+    upload_dir = Path(settings.upload_dir)
     for name in ("brand-logo.png", "logo.png"):
         p = upload_dir / name
         if p.exists():
-            return p
+            try:
+                return p.read_bytes()
+            except OSError:
+                continue
     return None
 
 
@@ -734,17 +910,19 @@ def upload_catalogue_qr_logo(
 ) -> CatalogueRead:
     """Upload (or replace) the QR-centre brand logo for one catalogue.
 
-    Accepts the common raster + vector formats. The image is stored
-    under ``uploads/qr-logos/{catalogue_id}{ext}`` so re-uploads
-    overwrite the previous file deterministically. The stored URL is
-    served via the public ``/api/v1/uploads`` static mount.
+    Accepts the common raster + vector formats. Stored via the
+    pluggable storage backend under ``qr-logos/{catalogue_id}{ext}``
+    so re-uploads overwrite deterministically and the same code path
+    works for local-disk and R2 installs.
     """
     from pathlib import Path
+
+    from app.services.storage import get_storage
 
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided.")
     ext = Path(file.filename).suffix.lower()
-    if ext not in {".png", ".jpg", ".jpeg", ".svg", ".webp"}:
+    if ext not in _QR_LOGO_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail="Logo must be a PNG, JPG, SVG or WebP image.",
@@ -752,21 +930,6 @@ def upload_catalogue_qr_logo(
 
     row = _catalogue_or_404(db, catalogue_id)
 
-    from app.core.config import get_settings
-
-    settings = get_settings()
-    logo_dir = Path(settings.upload_dir) / "qr-logos"
-    logo_dir.mkdir(parents=True, exist_ok=True)
-
-    # Delete any previous extension we wrote so the on-disk state
-    # stays in sync with the stored URL.
-    for existing in logo_dir.glob(f"{row.id}.*"):
-        try:
-            existing.unlink()
-        except OSError:
-            pass
-
-    out_path = logo_dir / f"{row.id}{ext}"
     data = file.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Empty logo file.")
@@ -775,9 +938,38 @@ def upload_catalogue_qr_logo(
             status_code=413,
             detail="Logo file exceeds the 4 MB cap.",
         )
-    out_path.write_bytes(data)
 
-    row.qr_logo_url = f"/api/v1/uploads/qr-logos/{row.id}{ext}"
+    storage = get_storage()
+    # A previous upload with a different extension would otherwise
+    # linger as a storage orphan AND keep getting served via the old
+    # URL until next overwrite. Brute-force-delete every known ext
+    # — at most 5 round-trips, no list-objects required.
+    for old_ext in _QR_LOGO_EXTENSIONS:
+        if old_ext == ext:
+            continue
+        try:
+            storage.delete_sync(_qr_logo_storage_key(row.id, old_ext))
+        except Exception:  # noqa: BLE001
+            pass
+
+    content_type = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".svg": "image/svg+xml",
+        ".webp": "image/webp",
+    }[ext]
+    try:
+        logo_url = storage.upload_sync(
+            _qr_logo_storage_key(row.id, ext), data, content_type
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to upload logo to storage: {exc}",
+        ) from exc
+
+    row.qr_logo_url = logo_url
     _audit(
         db,
         actor,
@@ -785,7 +977,7 @@ def upload_catalogue_qr_logo(
         action="marketing.catalogue.qr_logo.upload",
         target_type="catalogue",
         target_id=row.id,
-        details={"slug": row.slug, "bytes": len(data)},
+        details={"slug": row.slug, "bytes": len(data), "ext": ext},
     )
     db.commit()
     db.refresh(row)
@@ -803,20 +995,25 @@ def delete_catalogue_qr_logo(
     actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
 ) -> CatalogueRead:
     """Remove the per-catalogue QR logo, falling back to the global one."""
-    from pathlib import Path
+    from app.services.storage import get_storage
 
     row = _catalogue_or_404(db, catalogue_id)
     if not row.qr_logo_url:
         return CatalogueRead.model_validate(row)
 
-    from app.core.config import get_settings
-
-    settings = get_settings()
-    logo_dir = Path(settings.upload_dir) / "qr-logos"
-    for existing in logo_dir.glob(f"{row.id}.*"):
+    storage = get_storage()
+    # Drop the row's recorded key plus every other known extension —
+    # belt-and-braces in case a prior upload left an orphan.
+    keys_to_drop = set()
+    primary = _qr_logo_key_from_url(row.qr_logo_url)
+    if primary:
+        keys_to_drop.add(primary)
+    for ext in _QR_LOGO_EXTENSIONS:
+        keys_to_drop.add(_qr_logo_storage_key(row.id, ext))
+    for key in keys_to_drop:
         try:
-            existing.unlink()
-        except OSError:
+            storage.delete_sync(key)
+        except Exception:  # noqa: BLE001
             pass
 
     row.qr_logo_url = None
@@ -840,7 +1037,7 @@ def delete_catalogue_qr_logo(
 def catalogue_analytics(
     catalogue_id: int,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
+    actor: User = Depends(_CATALOGUES_VIEWER),
 ) -> CatalogueAnalytics:
     row = _catalogue_or_404(db, catalogue_id)
     total_views = int(
@@ -1017,7 +1214,7 @@ def marketing_dashboard(
     ),
     top_n: int = Query(default=5, ge=1, le=20),
     recent_n: int = Query(default=15, ge=1, le=50),
-    actor: User = Depends(require_permission(PERM_MARKETING_CATALOGUES_MANAGE)),
+    actor: User = Depends(_DASHBOARD_VIEWER),
     db: Session = Depends(get_db),
 ) -> MarketingDashboard:
     """One-shot read-model for the admin Marketing → Dashboard page.

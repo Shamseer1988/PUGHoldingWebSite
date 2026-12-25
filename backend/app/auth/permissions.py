@@ -52,6 +52,9 @@ PERM_HR_JOBS_CREATE = "hr:jobs:create"
 PERM_HR_JOBS_EDIT = "hr:jobs:edit"
 PERM_HR_JOBS_APPROVE = "hr:jobs:approve"
 PERM_HR_JOBS_PUBLISH = "hr:jobs:publish"
+# Bypass the approval step entirely: a holder's new jobs are auto-approved
+# and published on create, even when approval is globally required.
+PERM_HR_JOBS_POST_DIRECT = "hr:jobs:post_direct"
 PERM_HR_JOBS_DELETE = "hr:jobs:delete"
 
 # Candidates ---------------------------------------------------------------
@@ -79,6 +82,10 @@ PERM_HR_OFFERS_CREATE = "hr:offers:create"
 PERM_HR_OFFERS_APPROVE = "hr:offers:approve"
 PERM_HR_OFFERS_DELETE = "hr:offers:delete"
 
+# Assessments (Phase 2) ----------------------------------------------------
+PERM_HR_ASSESSMENTS_MANAGE = "hr:assessments:manage"
+PERM_HR_ASSESSMENTS_VIEW = "hr:assessments:view"
+
 # Reports + exports --------------------------------------------------------
 PERM_HR_REPORTS_VIEW_ALL = "hr:reports:view_all"
 PERM_HR_REPORTS_VIEW_DEPT = "hr:reports:view_dept"
@@ -94,11 +101,19 @@ PERM_HR_USERS_MANAGE = "hr:users:manage"  # super admin only
 
 # Marketing — Digital Offers & Catalogues module --------------------------
 # Lives under the website scope (any user with SCOPE_WEBSITE who holds
-# these keys can manage campaigns / catalogues). The two keys are kept
-# separate so future roles can split content authoring from campaign
-# scheduling.
+# these keys can use the marketing surface). Split into read / manage
+# levels so a viewer role (analytics-only) and a manager role
+# (full CRUD) can coexist; dashboard has its own ``view`` key so the
+# operator can grant analytics without granting CRUD.
+PERM_MARKETING_DASHBOARD_VIEW = "marketing:dashboard:view"
+PERM_MARKETING_CAMPAIGNS_READ = "marketing:campaigns:read"
 PERM_MARKETING_CAMPAIGNS_MANAGE = "marketing:campaigns:manage"
+PERM_MARKETING_CATALOGUES_READ = "marketing:catalogues:read"
 PERM_MARKETING_CATALOGUES_MANAGE = "marketing:catalogues:manage"
+PERM_MARKETING_SHORT_URLS_READ = "marketing:short_urls:read"
+PERM_MARKETING_SHORT_URLS_MANAGE = "marketing:short_urls:manage"
+PERM_MARKETING_QR_CODES_READ = "marketing:qr_codes:read"
+PERM_MARKETING_QR_CODES_MANAGE = "marketing:qr_codes:manage"
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +131,10 @@ HR_PERMISSIONS: Tuple[Tuple[str, str], ...] = (
     (PERM_HR_JOBS_EDIT, "Edit job openings"),
     (PERM_HR_JOBS_APPROVE, "Approve, reject or request revision on submitted jobs"),
     (PERM_HR_JOBS_PUBLISH, "Publish / unpublish approved jobs"),
+    (
+        PERM_HR_JOBS_POST_DIRECT,
+        "Post jobs directly without approval (when approval is required globally)",
+    ),
     (PERM_HR_JOBS_DELETE, "Delete job openings"),
     # Candidates
     (PERM_HR_CANDIDATES_VIEW_LIST, "View candidates list (search / filter)"),
@@ -142,6 +161,15 @@ HR_PERMISSIONS: Tuple[Tuple[str, str], ...] = (
     (PERM_HR_OFFERS_CREATE, "Prepare / edit offer letters"),
     (PERM_HR_OFFERS_APPROVE, "Approve and issue offers to candidates"),
     (PERM_HR_OFFERS_DELETE, "Delete / withdraw offers"),
+    # Assessments (Phase 2)
+    (
+        PERM_HR_ASSESSMENTS_MANAGE,
+        "Create / edit assessment templates, send invites, view submissions",
+    ),
+    (
+        PERM_HR_ASSESSMENTS_VIEW,
+        "Read assessment templates and candidate submissions",
+    ),
     # Reports
     (PERM_HR_REPORTS_VIEW_ALL, "View all HR reports"),
     (PERM_HR_REPORTS_VIEW_DEPT, "View reports scoped to own department"),
@@ -159,6 +187,38 @@ HR_PERMISSIONS: Tuple[Tuple[str, str], ...] = (
 HR_PERMISSION_KEYS = frozenset(key for key, _ in HR_PERMISSIONS)
 
 
+# Marketing module — collapsed under one "MARKETING" header in the
+# admin role matrix so a Marketing Manager / Viewer role is a clean
+# single block instead of two scattered checkboxes.
+MARKETING_PERMISSIONS: Tuple[Tuple[str, str], ...] = (
+    (PERM_MARKETING_DASHBOARD_VIEW, "View the Marketing analytics dashboard"),
+    (PERM_MARKETING_CAMPAIGNS_READ, "Browse offer campaigns (read-only)"),
+    (PERM_MARKETING_CAMPAIGNS_MANAGE, "Create and manage offer campaigns"),
+    (PERM_MARKETING_CATALOGUES_READ, "Browse catalogues and pages (read-only)"),
+    (PERM_MARKETING_CATALOGUES_MANAGE, "Upload, edit and reprocess catalogues"),
+    (PERM_MARKETING_SHORT_URLS_READ, "Browse short URLs and click counters (read-only)"),
+    (PERM_MARKETING_SHORT_URLS_MANAGE, "Create, edit and delete branded short URLs"),
+    (
+        PERM_MARKETING_QR_CODES_READ,
+        "Browse divisions, branch QR codes and scan analytics (read-only)",
+    ),
+    (
+        PERM_MARKETING_QR_CODES_MANAGE,
+        "Create divisions and QR codes, and re-point QR target links",
+    ),
+)
+
+MARKETING_PERMISSION_KEYS = frozenset(k for k, _ in MARKETING_PERMISSIONS)
+_ALL_MARKETING = tuple(k for k, _ in MARKETING_PERMISSIONS)
+_MARKETING_READ_ONLY = (
+    PERM_MARKETING_DASHBOARD_VIEW,
+    PERM_MARKETING_CAMPAIGNS_READ,
+    PERM_MARKETING_CATALOGUES_READ,
+    PERM_MARKETING_SHORT_URLS_READ,
+    PERM_MARKETING_QR_CODES_READ,
+)
+
+
 # ---------------------------------------------------------------------------
 # Role-to-permission matrix (the user's chosen "Standard ATS defaults")
 # ---------------------------------------------------------------------------
@@ -171,8 +231,14 @@ class RoleSpec:
     permissions: Tuple[str, ...] = field(default_factory=tuple)
 
 
-# Helper: full HR set for the all-powerful roles
-_ALL_HR = tuple(key for key, _ in HR_PERMISSIONS)
+# Helper: full HR set for the all-powerful roles. ``post_direct`` is
+# deliberately excluded — skipping the approval flow is an explicit, audited
+# per-role opt-in (assigned via the role matrix), never an implicit power of
+# the all-access roles. Super Admin still bypasses every RBAC check via
+# is_superuser; this exclusion only governs the job-approval bypass decision.
+_ALL_HR = tuple(
+    key for key, _ in HR_PERMISSIONS if key != PERM_HR_JOBS_POST_DIRECT
+)
 
 ROLE_SUPER_ADMIN = "Super Admin"
 ROLE_HR_ADMIN = "HR Admin"
@@ -184,8 +250,10 @@ ROLE_VIEWER = "Viewer / Auditor"
 
 
 HR_ROLES: Tuple[RoleSpec, ...] = (
-    # Super Admin gets every key explicitly (and bypasses checks via
-    # is_superuser anyway, but the explicit grant makes audit cleaner).
+    # Super Admin gets every key explicitly except hr:jobs:post_direct (see
+    # _ALL_HR) and bypasses RBAC via is_superuser anyway. The post_direct
+    # exclusion keeps a Super Admin's own job creations inside the approval
+    # flow unless they explicitly opt a role in via the role matrix.
     RoleSpec(
         name=ROLE_SUPER_ADMIN,
         description="Full system access — manages roles and permissions.",
@@ -217,6 +285,8 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
             PERM_HR_INTERVIEWS_FEEDBACK,
             PERM_HR_OFFERS_VIEW,
             PERM_HR_OFFERS_CREATE,
+            PERM_HR_ASSESSMENTS_MANAGE,
+            PERM_HR_ASSESSMENTS_VIEW,
             PERM_HR_REPORTS_VIEW_ALL,
             PERM_HR_REPORTS_EXPORT,
             PERM_HR_CV_DOWNLOAD,
@@ -258,6 +328,8 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
             PERM_HR_OFFERS_CREATE,
             PERM_HR_OFFERS_APPROVE,
             PERM_HR_OFFERS_DELETE,
+            PERM_HR_ASSESSMENTS_MANAGE,
+            PERM_HR_ASSESSMENTS_VIEW,
             PERM_HR_REPORTS_VIEW_ALL,
             PERM_HR_REPORTS_EXPORT,
             PERM_HR_CV_DOWNLOAD,
@@ -290,6 +362,8 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
             PERM_HR_INTERVIEWS_RESCHEDULE,
             PERM_HR_INTERVIEWS_FEEDBACK,
             PERM_HR_OFFERS_VIEW,
+            PERM_HR_ASSESSMENTS_MANAGE,
+            PERM_HR_ASSESSMENTS_VIEW,
             PERM_HR_REPORTS_VIEW_ALL,
             PERM_HR_REPORTS_EXPORT,
             PERM_HR_CV_DOWNLOAD,
@@ -310,6 +384,7 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
             PERM_HR_CANDIDATES_VIEW_DEPT,
             PERM_HR_INTERVIEWS_VIEW_ALL,  # filtered to dept rows in endpoint
             PERM_HR_INTERVIEWS_FEEDBACK,
+            PERM_HR_ASSESSMENTS_VIEW,
             PERM_HR_REPORTS_VIEW_DEPT,
             PERM_HR_REPORTS_EXPORT,
             PERM_HR_CV_DOWNLOAD,
@@ -344,6 +419,7 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
             PERM_HR_CANDIDATES_VIEW_FULL,
             PERM_HR_INTERVIEWS_VIEW_ALL,
             PERM_HR_OFFERS_VIEW,
+            PERM_HR_ASSESSMENTS_VIEW,
             PERM_HR_REPORTS_VIEW_ALL,
             PERM_HR_REPORTS_EXPORT,
             PERM_HR_CV_DOWNLOAD,
@@ -357,7 +433,64 @@ HR_ROLES: Tuple[RoleSpec, ...] = (
 HR_ROLES_BY_NAME = {spec.name: spec for spec in HR_ROLES}
 
 
+# Marketing — two role tiers. Manager has the full read+manage set;
+# Viewer is read + dashboard analytics, no CRUD.
+#
+# Scope is ``website`` (not ``system``). The original seed migration
+# (20260528_0019) used ``system`` so the role would show up in the
+# admin role picker without scope filtering, but ``system`` scope
+# auto-passes every ``require_scope(...)`` check — including
+# ``SCOPE_WEBSITE`` (CMS), ``SCOPE_HR``, and ``SCOPE_SYSTEM`` itself
+# — which silently gave Marketing users admin-level reach.
+# Migration 20260531_0026 flips the scope to ``website``; the
+# matching CMS / SEO endpoints additionally gate on
+# ``website.content.*`` / ``website.settings.*`` perm keys that
+# Marketing roles don't carry.
+ROLE_MARKETING_MANAGER = "Marketing Manager"
+ROLE_MARKETING_VIEWER = "Marketing Viewer"
+
+
+MARKETING_ROLES: Tuple[RoleSpec, ...] = (
+    RoleSpec(
+        name=ROLE_MARKETING_MANAGER,
+        description=(
+            "Marketing portal admin — full access to campaigns, catalogues, "
+            "PDF compressor and the analytics dashboard. Cannot touch HR, "
+            "users or site settings."
+        ),
+        permissions=_ALL_MARKETING,
+    ),
+    RoleSpec(
+        name=ROLE_MARKETING_VIEWER,
+        description=(
+            "Marketing analyst — read-only access to campaigns and "
+            "catalogues plus the analytics dashboard. Cannot upload, "
+            "edit or delete."
+        ),
+        permissions=_MARKETING_READ_ONLY,
+    ),
+)
+
+MARKETING_ROLES_BY_NAME = {spec.name: spec for spec in MARKETING_ROLES}
+
+
 __all__ = [
+    # marketing
+    "PERM_MARKETING_DASHBOARD_VIEW",
+    "PERM_MARKETING_CAMPAIGNS_READ",
+    "PERM_MARKETING_CAMPAIGNS_MANAGE",
+    "PERM_MARKETING_CATALOGUES_READ",
+    "PERM_MARKETING_CATALOGUES_MANAGE",
+    "PERM_MARKETING_SHORT_URLS_READ",
+    "PERM_MARKETING_SHORT_URLS_MANAGE",
+    "PERM_MARKETING_QR_CODES_READ",
+    "PERM_MARKETING_QR_CODES_MANAGE",
+    "MARKETING_PERMISSIONS",
+    "MARKETING_PERMISSION_KEYS",
+    "MARKETING_ROLES",
+    "MARKETING_ROLES_BY_NAME",
+    "ROLE_MARKETING_MANAGER",
+    "ROLE_MARKETING_VIEWER",
     # constants
     "PERM_HR_DASHBOARD_VIEW",
     "PERM_HR_JOBS_VIEW",
@@ -366,6 +499,7 @@ __all__ = [
     "PERM_HR_JOBS_EDIT",
     "PERM_HR_JOBS_APPROVE",
     "PERM_HR_JOBS_PUBLISH",
+    "PERM_HR_JOBS_POST_DIRECT",
     "PERM_HR_JOBS_DELETE",
     "PERM_HR_CANDIDATES_VIEW_LIST",
     "PERM_HR_CANDIDATES_VIEW_FULL",
@@ -386,6 +520,8 @@ __all__ = [
     "PERM_HR_OFFERS_CREATE",
     "PERM_HR_OFFERS_APPROVE",
     "PERM_HR_OFFERS_DELETE",
+    "PERM_HR_ASSESSMENTS_MANAGE",
+    "PERM_HR_ASSESSMENTS_VIEW",
     "PERM_HR_REPORTS_VIEW_ALL",
     "PERM_HR_REPORTS_VIEW_DEPT",
     "PERM_HR_REPORTS_VIEW_MINE",

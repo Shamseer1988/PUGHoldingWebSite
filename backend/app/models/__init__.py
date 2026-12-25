@@ -44,17 +44,31 @@ from app.models.hr_ats import (
     JobRevision,
     OfferTracking,
 )
+from app.models.hr_assessment import (
+    Assessment,
+    AssessmentAnswer,
+    AssessmentChoice,
+    AssessmentInvite,
+    AssessmentQuestion,
+    AssessmentSubmission,
+)
 from app.models.marketing import (
     Catalogue,
     CataloguePage,
     CatalogueViewEvent,
     OfferCampaign,
 )
+from app.models.marketing_qr import (
+    MarketingDivision,
+    MarketingQrCode,
+    MarketingQrScanEvent,
+)
 from app.models.seo import (
     SeoSetting,
     SeoVerification,
     TrackingIntegration,
 )
+from app.models.short_url import ShortUrl
 
 __all__ = [
     "TimestampMixin",
@@ -95,13 +109,26 @@ __all__ = [
     "JobOpening",
     "JobRevision",
     "OfferTracking",
+    # HR — Phase 2 assessment workflow
+    "Assessment",
+    "AssessmentAnswer",
+    "AssessmentChoice",
+    "AssessmentInvite",
+    "AssessmentQuestion",
+    "AssessmentSubmission",
     # Marketing — Digital Offers & Catalogues
     "Catalogue",
     "CataloguePage",
     "CatalogueViewEvent",
     "OfferCampaign",
+    # Marketing — Divisions & branch QR codes
+    "MarketingDivision",
+    "MarketingQrCode",
+    "MarketingQrScanEvent",
     # SEO
     "SeoSetting",
     "SeoVerification",
     "TrackingIntegration",
+    # Marketing — Tools
+    "ShortUrl",
 ]

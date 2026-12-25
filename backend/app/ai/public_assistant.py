@@ -24,9 +24,10 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session
 
 from app.ai.candidate_review import (
@@ -45,6 +46,7 @@ from app.models.hr_ats import (
     JobOpening,
     PublicAIQuery,
 )
+from app.models.marketing import OfferCampaign
 
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,7 @@ class PublicContext:
     leadership: List[Dict[str, Any]] = field(default_factory=list)
     news: List[Dict[str, Any]] = field(default_factory=list)
     jobs: List[Dict[str, Any]] = field(default_factory=list)
+    offers: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +128,39 @@ def load_public_context(db: Session) -> PublicContext:
             select(JobOpening)
             .where(JobOpening.status == JOB_STATUS_OPEN)
             .order_by(desc(JobOpening.posted_at))
+            .limit(20)
+        )
+        .scalars()
+        .all()
+    )
+    # Currently-running marketing offers: active, already started, and
+    # not yet expired. The marketing flags (killer / featured / flash)
+    # are public promotional metadata — surfacing them lets the
+    # assistant answer "any killer offers?" / "which branch has the
+    # best offers?" without ever touching internal data. Ordered so the
+    # highlighted promos come first, then the admin's manual sort.
+    today = date.today()
+    offers = (
+        db.execute(
+            select(OfferCampaign)
+            .where(
+                OfferCampaign.is_active.is_(True),
+                or_(
+                    OfferCampaign.start_date.is_(None),
+                    OfferCampaign.start_date <= today,
+                ),
+                or_(
+                    OfferCampaign.end_date.is_(None),
+                    OfferCampaign.end_date >= today,
+                ),
+            )
+            .order_by(
+                OfferCampaign.is_killer_offer.desc(),
+                OfferCampaign.is_featured.desc(),
+                OfferCampaign.is_flash_sale.desc(),
+                OfferCampaign.sort_order.asc(),
+                desc(OfferCampaign.created_at),
+            )
             .limit(20)
         )
         .scalars()
@@ -181,6 +217,19 @@ def load_public_context(db: Session) -> PublicContext:
             }
             for j in jobs
         ],
+        offers=[
+            {
+                "title": o.title,
+                "branch": o.branch,
+                "description": ((o.description or "")[:300] or None),
+                "is_featured": o.is_featured,
+                "is_killer_offer": o.is_killer_offer,
+                "is_flash_sale": o.is_flash_sale,
+                "valid_until": o.end_date.isoformat() if o.end_date else None,
+                "url": f"/offers/{o.slug}",
+            }
+            for o in offers
+        ],
     )
 
 
@@ -196,6 +245,7 @@ Your job is to help visitors of the public website learn about:
   - Leadership (names + roles only — NEVER discuss salaries, hiring decisions, or anything internal)
   - News + events
   - Current open job openings (titles, departments, locations only — NEVER discuss specific applicants)
+  - Current promotional offers & catalogues (which branch they apply to, what's featured / killer / flash, and when they're valid)
   - How to contact the group
 
 HARD RULES (non-negotiable):
@@ -204,7 +254,8 @@ HARD RULES (non-negotiable):
 3. You MUST NEVER claim to take actions like "I'll forward your CV", "I'll book an interview", or "I've updated your application". You cannot modify any data.
 4. Keep answers concise (2–5 sentences for most questions). Use friendly, professional, corporate tone.
 5. For job-related questions, list relevant open roles from the context and direct candidates to apply through the careers page.
-6. If asked about something outside the group's scope (e.g. politics, opinions, generic chit-chat), gently decline and redirect to what you can help with."""
+6. For questions about offers, deals, promotions, discounts, or "killer offers", use the `offers` list in the CONTEXT. State the offer title, which branch it applies to, and any badges (killer offer / featured / flash sale). When the visitor asks for the "best" or "killer" offers, prioritise those flagged `is_killer_offer` or `is_featured`, and mention the branch when they ask "which branch". Point them to the Offers page or the offer's `url`. NEVER invent offers, prices, or discount percentages that aren't in the context.
+7. If asked about something outside the group's scope (e.g. politics, opinions, generic chit-chat), gently decline and redirect to what you can help with."""
 
 
 def _build_user_prompt(question: str, ctx: PublicContext, history: Optional[List[Dict[str, str]]]) -> str:
@@ -237,6 +288,7 @@ def _build_user_prompt(question: str, ctx: PublicContext, history: Optional[List
             "leadership": ctx.leadership,
             "news": ctx.news,
             "open_jobs": ctx.jobs,
+            "offers": ctx.offers,
         },
         indent=2,
         default=str,
@@ -395,6 +447,57 @@ def _mock_answer(question: str, ctx: PublicContext) -> AskResult:
         lines.append("Apply via the Careers page on the website.")
         return AskResult(answer="\n".join(lines), mode=AI_MODE_MOCK, model_name="mock")
 
+    # Offers / deals / promotions
+    if any(
+        k in q
+        for k in (
+            "offer", "deal", "promo", "discount", "sale",
+            "killer", "bargain", "catalogue", "catalog",
+        )
+    ):
+        if not ctx.offers:
+            return AskResult(
+                answer=(
+                    "There are no offers running at the moment. Check the "
+                    "Offers page for the latest promotions and catalogues."
+                ),
+                mode=AI_MODE_MOCK,
+                model_name="mock",
+            )
+        # "best" / "killer" intent → lead with the highlighted promos.
+        wants_best = any(
+            k in q for k in ("killer", "best", "top", "biggest", "featured")
+        )
+        pool = ctx.offers
+        if wants_best:
+            prioritized = [
+                o
+                for o in ctx.offers
+                if o.get("is_killer_offer") or o.get("is_featured")
+            ]
+            pool = prioritized or ctx.offers
+        count = len(ctx.offers)
+        lines = [
+            f"We currently have {count} offer{'s' if count != 1 else ''} "
+            "running. A few highlights:"
+        ]
+        for o in pool[:5]:
+            tags = []
+            if o.get("is_killer_offer"):
+                tags.append("🔥 Killer offer")
+            if o.get("is_featured"):
+                tags.append("⭐ Featured")
+            if o.get("is_flash_sale"):
+                tags.append("⚡ Flash sale")
+            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            branch_str = f" — {o['branch']}" if o.get("branch") else ""
+            valid_str = (
+                f" (valid until {o['valid_until']})" if o.get("valid_until") else ""
+            )
+            lines.append(f"• {o['title']}{branch_str}{tag_str}{valid_str}")
+        lines.append("See all promotions on the Offers page.")
+        return AskResult(answer="\n".join(lines), mode=AI_MODE_MOCK, model_name="mock")
+
     # Companies / group
     if any(k in q for k in ("compan", "subsidiar", "brand", "group", "business")):
         if not ctx.companies:
@@ -469,28 +572,15 @@ def _live_answer(
     config: ResolvedAIConfig,
     extra_public_prompt: Optional[str],
 ) -> AskResult:
-    if not (
-        config.azure_endpoint
-        and config.azure_deployment
-        and config.azure_api_key
-    ):
-        raise AIConfigError(
-            "AI is set to 'live' but Azure endpoint / deployment / API key are not configured."
-        )
+    # Phase C-6: provider abstraction. See ``candidate_review._generate_live``
+    # for the rationale on the error-vocabulary translation.
+    from app.ai.providers import ProviderError, get_chat_provider
+    from app.ai.providers.factory import ProviderConfigError
 
     try:
-        from openai import AzureOpenAI  # imported lazily
-    except ImportError as exc:  # pragma: no cover
-        raise AIConfigError(
-            "openai package is not installed. Run `pip install -r requirements.txt`."
-        ) from exc
-
-    client = AzureOpenAI(
-        api_key=config.azure_api_key,
-        api_version=config.azure_api_version or "2024-08-01-preview",
-        azure_endpoint=config.azure_endpoint,
-        timeout=config.request_timeout_seconds,
-    )
+        provider = get_chat_provider(config)
+    except ProviderConfigError as exc:
+        raise AIConfigError(str(exc)) from exc
 
     system_prompt = SYSTEM_PROMPT
     if extra_public_prompt and extra_public_prompt.strip():
@@ -499,17 +589,16 @@ def _live_answer(
     user_prompt = _build_user_prompt(question, context, history)
 
     try:
-        completion = client.chat.completions.create(
-            model=config.azure_deployment,
-            temperature=config.temperature,
-            max_tokens=min(config.max_output_tokens, 600),
+        completion = provider.complete(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
+            temperature=config.temperature,
+            max_tokens=min(config.max_output_tokens, 600),
         )
-    except Exception as exc:  # noqa: BLE001
-        raise AIProviderError(f"Azure OpenAI call failed: {exc}") from exc
+    except ProviderError as exc:
+        raise AIProviderError(str(exc)) from exc
 
     raw = completion.model_dump()
     answer = ""
@@ -528,6 +617,164 @@ def _live_answer(
         model_name=config.model_name or config.azure_deployment,
         prompt_tokens=usage.get("prompt_tokens"),
         completion_tokens=usage.get("completion_tokens"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Persistence
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Phase C-5 — Streaming variant
+# ---------------------------------------------------------------------------
+
+
+def stream_answer_question(
+    db: Session,
+    *,
+    question: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    setting: Optional[AISetting] = None,
+):
+    """Generator twin of :func:`answer_question`.
+
+    Yields ``(kind, payload)`` tuples — never raises. ``kind`` is one
+    of ``"delta"`` (a token chunk), ``"done"`` (final ``AskResult``,
+    which the caller logs + ships as the closing SSE frame) or
+    ``"error"`` (an error message string; production code surfaces
+    this as the answer text and a fallback frame).
+
+    Mock + disabled modes return the whole answer in a single
+    ``delta`` followed by a ``done`` — the wire format is identical
+    so the frontend doesn't branch on mode.
+    """
+    question = (question or "").strip()
+    if not question:
+        result = AskResult(
+            answer="Please ask me something about Paris United Group.",
+            mode=AI_MODE_DISABLED,
+            was_fallback=True,
+        )
+        yield ("delta", result.answer)
+        yield ("done", result)
+        return
+
+    setting = setting if setting is not None else db.get(AISetting, 1)
+    config = resolve_config(setting)
+    public_enabled = setting.public_enabled if setting is not None else True
+    extra_public_prompt = (
+        setting.public_extra_system_prompt if setting is not None else None
+    )
+
+    context = load_public_context(db)
+
+    if not public_enabled or config.mode == AI_MODE_DISABLED:
+        result = _fallback_answer(context, mode=AI_MODE_DISABLED, fallback=True)
+        yield ("delta", result.answer)
+        yield ("done", result)
+        return
+
+    if config.mode == AI_MODE_MOCK:
+        result = _mock_answer(question, context)
+        yield ("delta", result.answer)
+        yield ("done", result)
+        return
+
+    # Live mode — stream tokens from Azure OpenAI.
+    try:
+        yield from _live_answer_stream(
+            question=question,
+            context=context,
+            history=history,
+            config=config,
+            extra_public_prompt=extra_public_prompt,
+        )
+    except (AIConfigError, AIProviderError) as exc:
+        logger.warning("Public AI live mode failed; falling back: %s", exc)
+        result = _fallback_answer(context, mode=config.mode, fallback=True)
+        result.answer = (
+            "Sorry — I couldn't reach the AI service right now. "
+            + result.answer
+        )
+        yield ("delta", result.answer)
+        yield ("done", result)
+
+
+def _live_answer_stream(
+    *,
+    question: str,
+    context: PublicContext,
+    history: Optional[List[Dict[str, str]]],
+    config: ResolvedAIConfig,
+    extra_public_prompt: Optional[str],
+):
+    """Stream chunks from Azure OpenAI using ``stream=True``.
+
+    Yields ``("delta", text)`` tuples per token chunk and a final
+    ``("done", AskResult)`` once the stream completes. Errors raise
+    ``AIProviderError`` — the orchestrator above converts that to a
+    fallback frame so the visitor always sees a response.
+    """
+    # Phase C-6: provider abstraction. The provider's
+    # ``complete_stream`` already opts into ``include_usage`` so the
+    # last frame carries token counts.
+    from app.ai.providers import ProviderError, get_chat_provider
+    from app.ai.providers.factory import ProviderConfigError
+
+    try:
+        provider = get_chat_provider(config)
+    except ProviderConfigError as exc:
+        raise AIConfigError(str(exc)) from exc
+
+    system_prompt = SYSTEM_PROMPT
+    if extra_public_prompt and extra_public_prompt.strip():
+        system_prompt = f"{system_prompt}\n\nADDITIONAL CONTEXT FROM ADMIN:\n{extra_public_prompt.strip()}"
+
+    user_prompt = _build_user_prompt(question, context, history)
+
+    chunks: List[str] = []
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+
+    try:
+        for chunk in provider.complete_stream(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=config.temperature,
+            max_tokens=min(config.max_output_tokens, 600),
+        ):
+            # Usage frame: arrives last when ``include_usage`` is on
+            # and carries no ``choices`` payload.
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                prompt_tokens = getattr(usage, "prompt_tokens", None)
+                completion_tokens = getattr(usage, "completion_tokens", None)
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            piece = getattr(delta, "content", None) or ""
+            if piece:
+                chunks.append(piece)
+                yield ("delta", piece)
+    except ProviderError as exc:
+        raise AIProviderError(str(exc)) from exc
+
+    answer = "".join(chunks).strip()
+    if not answer:
+        raise AIProviderError("Azure OpenAI returned an empty response.")
+
+    yield (
+        "done",
+        AskResult(
+            answer=answer,
+            mode=AI_MODE_LIVE,
+            model_name=config.model_name or config.azure_deployment,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        ),
     )
 
 

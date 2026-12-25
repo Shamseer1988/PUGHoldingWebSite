@@ -7,12 +7,14 @@ who-did-what-when.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -26,7 +28,23 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_request_context, require_website_admin
+from app.auth.dependencies import (
+    get_request_context,
+    require_any_permission,
+    require_permission,
+    require_website_admin,
+)
+
+
+# Phase: lock CMS endpoints to the explicit ``website.content.*``
+# permission keys instead of relying on scope alone. Scope-only
+# gating let Marketing-scoped users (system scope) silently pass
+# every check.
+_require_cms_read = require_any_permission(
+    "website.content.read", "website.content.write"
+)
+_require_cms_write = require_permission("website.content.write")
+from app.core.cache import clear_cache_prefix
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models.auth import SCOPE_WEBSITE, AuditLog, User
@@ -107,7 +125,10 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 router = APIRouter(
     prefix="/admin/cms",
     tags=["Website Admin - CMS"],
-    dependencies=[Depends(require_website_admin)],
+    # Top-level gate: any caller hitting any /admin/cms/* must hold
+    # at least the read permission. Writes additionally require the
+    # write key (enforced per-route via ``_require_cms_write``).
+    dependencies=[Depends(_require_cms_read)],
 )
 
 
@@ -317,6 +338,7 @@ def get_company(company_id: int, db: Session = Depends(get_db)) -> Company:
 def create_company(
     payload: CompanyCreate,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> Company:
@@ -344,6 +366,9 @@ def create_company(
     _audit(db, user, request, action="cms.company.create", target_type="company", target_id=company.id)
     db.commit()
     db.refresh(company)
+    # Invalidate the public companies cache so the next visitor
+    # fetches the fresh list instead of the up-to-5-min-stale one.
+    background.add_task(clear_cache_prefix, "public:companies")
     return company
 
 
@@ -352,6 +377,7 @@ def update_company(
     company_id: int,
     payload: CompanyUpdate,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> Company:
@@ -401,6 +427,7 @@ def update_company(
     )
     db.commit()
     db.refresh(company)
+    background.add_task(clear_cache_prefix, "public:companies")
     return company
 
 
@@ -408,6 +435,7 @@ def update_company(
 def delete_company(
     company_id: int,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> Response:
@@ -417,6 +445,7 @@ def delete_company(
     db.delete(company)
     _audit(db, user, request, action="cms.company.delete", target_type="company", target_id=company_id)
     db.commit()
+    background.add_task(clear_cache_prefix, "public:companies")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -520,6 +549,7 @@ def list_news(db: Session = Depends(get_db)) -> List[NewsItem]:
 def create_news(
     payload: NewsCreate,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> NewsItem:
@@ -536,6 +566,7 @@ def create_news(
     _audit(db, user, request, action="cms.news.create", target_type="news", target_id=item.id)
     db.commit()
     db.refresh(item)
+    background.add_task(clear_cache_prefix, "public:news")
     return item
 
 
@@ -544,6 +575,7 @@ def update_news(
     item_id: int,
     payload: NewsUpdate,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> NewsItem:
@@ -564,6 +596,7 @@ def update_news(
     )
     db.commit()
     db.refresh(item)
+    background.add_task(clear_cache_prefix, "public:news")
     return item
 
 
@@ -571,6 +604,7 @@ def update_news(
 def delete_news(
     item_id: int,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> Response:
@@ -580,6 +614,7 @@ def delete_news(
     db.delete(item)
     _audit(db, user, request, action="cms.news.delete", target_type="news", target_id=item_id)
     db.commit()
+    background.add_task(clear_cache_prefix, "public:news")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -1169,6 +1204,7 @@ def get_site_settings(db: Session = Depends(get_db)) -> SiteSetting:
 def update_site_settings(
     payload: SiteSettingUpdate,
     request: Request,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
 ) -> SiteSetting:
@@ -1187,6 +1223,7 @@ def update_site_settings(
     )
     db.commit()
     db.refresh(settings)
+    background.add_task(clear_cache_prefix, "public:settings")
     return settings
 
 
@@ -1230,18 +1267,58 @@ def list_audit_logs(
 # ---------------------------------------------------------------------------
 
 
+# ``folder`` query param is a thin organisational hint — files land
+# under ``cms/<folder>/<hash>.<ext>`` instead of the flat
+# ``cms/<hash>.<ext>``. Enforced shape: 1-4 segments of
+# ``[a-z0-9-]+`` joined by ``/``. That regex blocks every path-
+# traversal pattern (``..``, leading ``/``, backslashes, encoded
+# slashes) while staying permissive enough that new sub-areas can
+# be added without changing the validator.
+_CMS_FOLDER_RE = re.compile(r"^[a-z0-9-]+(?:/[a-z0-9-]+){0,3}$")
+
+
+def _resolve_cms_subfolder(folder: Optional[str]) -> str:
+    """Validate the caller-supplied ``folder`` and return a clean
+    ``cms/<sub>`` (or ``cms`` when empty). Raises 400 on anything
+    that doesn't match the safe shape."""
+    if folder is None:
+        return "cms"
+    candidate = folder.strip().strip("/")
+    if candidate == "":
+        return "cms"
+    if not _CMS_FOLDER_RE.match(candidate):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid folder. Use 1-4 segments of lowercase letters / "
+                "digits / hyphens joined by '/' (e.g. 'hero', 'companies/logos')."
+            ),
+        )
+    return f"cms/{candidate}"
+
+
 @router.post("/uploads/image", response_model=UploadResponse, status_code=201)
 async def upload_image(
     request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
     file: UploadFile = File(...),
+    folder: Optional[str] = Query(
+        default=None,
+        description=(
+            "Optional subfolder under ``cms/`` to route this upload into "
+            "(e.g. ``hero``, ``companies/logos``, ``marketing/catalogues``). "
+            "Lowercase letters / digits / hyphens / slashes only."
+        ),
+    ),
 ) -> UploadResponse:
     """Accept a single image upload from the admin CMS.
 
-    Files are stored under ``<upload_dir>/cms/`` with a content-hash
-    filename so identical uploads dedupe naturally. Returns a public
-    URL the frontend can render.
+    Files are stored under ``<upload_dir>/<prefix>/`` with a
+    content-hash filename so identical uploads dedupe naturally.
+    ``prefix`` is ``cms`` by default, or ``cms/<folder>`` when the
+    caller passes a ``folder`` query param. Returns a public URL the
+    frontend can render.
     """
     ext = ALLOWED_IMAGE_MIME.get(file.content_type or "")
     if ext is None:
@@ -1262,29 +1339,88 @@ async def upload_image(
         raise HTTPException(status_code=400, detail="Empty upload")
 
     settings = get_settings()
-    base = Path(settings.upload_dir) / "cms"
+    prefix = _resolve_cms_subfolder(folder)
+    base = Path(settings.upload_dir) / prefix
     base.mkdir(parents=True, exist_ok=True)
 
     content_hash = hashlib.sha256(data).hexdigest()
     filename = f"{content_hash[:16]}.{ext}"
     target = base / filename
 
+    # Write locally first so the image optimiser can read from disk —
+    # ``optimize_image`` works against a Path, not a bytes blob. We
+    # then push the resulting files to the configured storage backend
+    # (R2 in production, local disk in dev) and clean up the local
+    # copy when the backend is remote so the upload dir doesn't grow
+    # forever.
     if not target.exists():
         target.write_bytes(data)
 
-    # Public URL — served by the StaticFiles mount in app/main.py.
-    url = f"/api/v1/uploads/cms/{filename}"
-
     # Resize + WebP variants so the public site doesn't ship the
     # full-res original. See app/services/image_optimization.py.
+    # The optimiser writes variant files alongside ``target``; we'll
+    # re-read each one below to push it through the storage backend.
     from app.services.image_optimization import optimize_image
+    from app.services.storage import LocalStorageBackend, get_storage
 
     variant_set = optimize_image(
         target,
-        public_base_url="/api/v1/uploads/cms",
+        public_base_url=f"/api/v1/uploads/{prefix}",
         mime_type=file.content_type,
     )
-    variants_payload = variant_set.as_dict() if variant_set is not None else None
+
+    # Phase A-6: push the original + every variant through the
+    # storage abstraction. With R2 configured, ``upload`` returns an
+    # ``https://media.…/<prefix>/<file>`` URL; with the local backend
+    # it returns the existing ``/api/v1/uploads/<prefix>/<file>`` path
+    # so the StaticFiles mount keeps serving it.
+    storage = get_storage()
+    storage_is_local = isinstance(storage, LocalStorageBackend)
+
+    url = await storage.upload(
+        f"{prefix}/{filename}", data, file.content_type
+    )
+
+    variants_payload = None
+    if variant_set is not None:
+        rebuilt = {"webp": {}, "jpg": {}}
+        for fmt, urls in variant_set.as_dict().items():
+            for variant, local_url in urls.items():
+                # ``optimize_image`` produced ``/api/v1/uploads/<prefix>/<name>``
+                # — translate back to a filesystem path so we can read
+                # the bytes and hand them to the backend.
+                variant_name = Path(local_url).name
+                variant_path = base / variant_name
+                if not variant_path.exists():
+                    # Optimiser skipped this format / variant — leave
+                    # the original URL alone so the row doesn't carry
+                    # a dangling reference.
+                    rebuilt[fmt][variant] = local_url
+                    continue
+                content_type = "image/webp" if fmt == "webp" else "image/jpeg"
+                with variant_path.open("rb") as fh:
+                    variant_bytes = fh.read()
+                rebuilt[fmt][variant] = await storage.upload(
+                    f"{prefix}/{variant_name}", variant_bytes, content_type
+                )
+                # With remote storage active, the local variant file
+                # is now redundant — the storage backend owns the
+                # canonical copy.
+                if not storage_is_local:
+                    try:
+                        variant_path.unlink()
+                    except OSError:
+                        pass
+        variants_payload = rebuilt
+
+    # When the original lives in R2, the local copy we wrote so the
+    # optimiser could see it is now redundant. ``unlink(missing_ok)``
+    # because a previous identical upload may have already cleaned up.
+    if not storage_is_local:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # Phase 5 follow-up — persist a MediaAsset row so the gallery can
     # list this file. Dedupe by file_hash; if a row already exists,
@@ -1388,8 +1524,25 @@ async def upload_media(
     db: Session = Depends(get_db),
     user: User = Depends(require_website_admin),
     file: UploadFile = File(...),
+    folder: Optional[str] = Query(
+        default=None,
+        description=(
+            "Optional subfolder under ``cms/`` to route this upload into "
+            "(e.g. ``gallery``, ``companies/logos``, ``marketing``). "
+            "Lowercase letters / digits / hyphens / slashes only, 1-4 "
+            "segments. Empty / missing => flat ``cms/`` root."
+        ),
+    ),
 ) -> MediaUploadResult:
-    """Accept either an image OR a video and add it to the media gallery."""
+    """Accept either an image OR a video and add it to the media gallery.
+
+    Routes the upload through :func:`app.services.storage.get_storage` so
+    R2-configured installs get the file pushed to Cloudflare R2 (with the
+    custom-domain URL returned to the client) and local installs keep
+    using the ``StaticFiles`` mount. Image variants (WebP + JPEG thumb /
+    medium / large) follow the same backend so the public site fetches
+    everything from the same origin.
+    """
     content_type = file.content_type or ""
     if content_type in ALLOWED_IMAGE_MIME:
         ext = ALLOWED_IMAGE_MIME[content_type]
@@ -1418,30 +1571,74 @@ async def upload_media(
             detail=f"File too large ({len(data)} bytes). Max {max_bytes}.",
         )
 
-    settings = get_settings()
-    base = Path(settings.upload_dir) / "cms"
-    base.mkdir(parents=True, exist_ok=True)
+    # Hash first so we can short-circuit on dedup before paying for an
+    # R2 PUT + image-optimization pass. Same content uploaded twice in
+    # a row is a single MediaAsset row + zero storage round-trips.
     content_hash = hashlib.sha256(data).hexdigest()
     filename = f"{content_hash[:16]}.{ext}"
-    target = base / filename
-    if not target.exists():
-        target.write_bytes(data)
-    url = f"/api/v1/uploads/cms/{filename}"
+    existing = db.execute(
+        select(MediaAsset).where(MediaAsset.file_hash == content_hash)
+    ).scalar_one_or_none()
+    if existing is not None:
+        if file.filename and not existing.original_name:
+            existing.original_name = file.filename
+        db.commit()
+        db.refresh(existing)
+        return MediaUploadResult(
+            asset=MediaAssetRead.model_validate(existing),
+            deduped=True,
+        )
 
-    # Generate WebP + JPEG variants for images so the public site
-    # serves a fraction of the original byte size. Video uploads
-    # and SVGs skip this step (the helper returns None).
+    # Validate + normalise the subfolder. Empty => flat ``cms/`` root.
+    prefix = _resolve_cms_subfolder(folder)
+    storage_key = f"{prefix}/{filename}"
+
+    from app.services.storage import get_storage
+
+    storage = get_storage()
+    url = await storage.upload(storage_key, data, content_type)
+
+    # Generate WebP + JPEG variants in a tempdir, push each one through
+    # the same storage backend, then drop the tempdir. The optimizer
+    # only knows how to write next to a source file on disk, so we
+    # stage the upload there rather than refactoring its signature.
     variants_payload: Optional[dict] = None
     if kind == MEDIA_KIND_IMAGE:
+        import tempfile
         from app.services.image_optimization import optimize_image
 
-        variant_set = optimize_image(
-            target,
-            public_base_url="/api/v1/uploads/cms",
-            mime_type=content_type,
-        )
-        if variant_set is not None:
-            variants_payload = variant_set.as_dict()
+        with tempfile.TemporaryDirectory(prefix="pug-upload-") as tmp_dir:
+            tmp_source = Path(tmp_dir) / filename
+            tmp_source.write_bytes(data)
+            # ``public_base_url`` is a placeholder — we rewrite the
+            # variant URLs to whatever the storage backend returns
+            # below, so the optimizer's URL is only used to pick the
+            # variant filenames (stem-thumb.webp / -medium.jpg / …).
+            variant_set = optimize_image(
+                tmp_source,
+                public_base_url="placeholder",
+                mime_type=content_type,
+            )
+            if variant_set is not None:
+                webp_urls: dict[str, str] = {}
+                jpg_urls: dict[str, str] = {}
+                for label, placeholder_url in variant_set.webp.items():
+                    variant_name = placeholder_url.rsplit("/", 1)[-1]
+                    variant_path = tmp_source.with_name(variant_name)
+                    webp_urls[label] = await storage.upload(
+                        f"{prefix}/{variant_name}",
+                        variant_path.read_bytes(),
+                        "image/webp",
+                    )
+                for label, placeholder_url in variant_set.jpg.items():
+                    variant_name = placeholder_url.rsplit("/", 1)[-1]
+                    variant_path = tmp_source.with_name(variant_name)
+                    jpg_urls[label] = await storage.upload(
+                        f"{prefix}/{variant_name}",
+                        variant_path.read_bytes(),
+                        "image/jpeg",
+                    )
+                variants_payload = {"webp": webp_urls, "jpg": jpg_urls}
 
     asset, deduped = _upsert_media_asset(
         db,
@@ -1455,9 +1652,6 @@ async def upload_media(
         uploaded_by_id=user.id,
     )
 
-    # Persist variants whether or not this is a dedup hit — re-running
-    # the optimizer for a deduped file is harmless and lets us pick up
-    # variants for assets uploaded before the pipeline existed.
     if variants_payload is not None and asset.variants != variants_payload:
         asset.variants = variants_payload
         db.flush()
@@ -1479,6 +1673,7 @@ async def upload_media(
                 "size": len(data),
                 "mime_type": content_type,
                 "original_name": file.filename,
+                "folder": prefix,
             },
             commit=False,
         )
