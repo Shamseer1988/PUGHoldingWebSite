@@ -9,13 +9,13 @@ const EXPECTED = [
   ["/careers/finance-manager", "/careers"],
   ["/our-services/wholesale", "/companies"],
   ["/our-services/wholesale/paris-food-international", "/companies/paris-food-international"],
-  ["/our-services/wholesale/doha-fashion-wholesale", "/companies/doha-fashion"],
+  ["/our-services/wholesale/doha-fashion-wholesale", "/companies/doha-fashion-trading"],
   ["/our-services/retail/paris-hyper-market-muntazah", "/companies/paris-hyper-market"],
   ["/our-services/retail/paris-hyper-market-al-athiya", "/companies/paris-hyper-market"],
   ["/www.parishypermarket.com", "/companies/paris-hyper-market"],
-  ["/our-services/distribution/yellow-tech-trading", "/companies/yellowtech-trading"],
+  ["/our-services/distribution/yellow-tech-trading", "/companies/yellowtech-garage"],
   ["/maharib-foods", "/companies/maharib-fresh-trading"],
-  ["/our-services/retail/al-mihrab-grocery", "/companies/al-mihrab-groceries"],
+  ["/our-services/retail/al-mihrab-grocery", "/companies"],
 ];
 
 describe("legacy URL redirects", () => {

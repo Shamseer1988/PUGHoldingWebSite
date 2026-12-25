@@ -127,7 +127,7 @@ const nextConfig = {
       ],
       [
         "/our-services/wholesale/doha-fashion-wholesale",
-        "/companies/doha-fashion",
+        "/companies/doha-fashion-trading",
       ],
       [
         "/our-services/retail/paris-hyper-market-muntazah",
@@ -140,10 +140,10 @@ const nextConfig = {
       ["/www.parishypermarket.com", "/companies/paris-hyper-market"],
       [
         "/our-services/distribution/yellow-tech-trading",
-        "/companies/yellowtech-trading",
+        "/companies/yellowtech-garage",
       ],
       ["/maharib-foods", "/companies/maharib-fresh-trading"],
-      ["/our-services/retail/al-mihrab-grocery", "/companies/al-mihrab-groceries"],
+      ["/our-services/retail/al-mihrab-grocery", "/companies"],
     ].map(([source, destination]) => ({
       source,
       destination,
