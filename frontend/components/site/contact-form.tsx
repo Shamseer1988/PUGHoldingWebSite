@@ -23,6 +23,12 @@ const DEPARTMENTS = [
   "Management Office",
 ];
 
+declare global {
+  interface Window {
+    dataLayer?: unknown[];
+  }
+}
+
 export function ContactForm() {
   const [name, setName] = React.useState("");
   const [email, setEmail] = React.useState("");
@@ -58,7 +64,12 @@ export function ContactForm() {
           ? err.message
           : "Unable to send message. Please try again."
       );
+      return;
     }
+    // Analytics: only reached once the API accepted the message. Keep the
+    // payload free of personal data (no name, email, phone or message).
+    window.dataLayer = window.dataLayer || [];
+    window.dataLayer.push({ event: "contact_form_success", department });
   }
 
   if (state === "success") {
